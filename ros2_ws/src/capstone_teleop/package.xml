@@ -15,6 +15,13 @@
 
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>python3-tk</exec_depend>
+  <exec_depend>robot_state_publisher</exec_depend>
+  <exec_depend>realsense2_camera</exec_depend>
+  <exec_depend>image_tools</exec_depend>
   <exec_depend>joy</exec_depend>
   <exec_depend>indy_driver</exec_depend>
   <exec_depend>capstone_mark7</exec_depend>

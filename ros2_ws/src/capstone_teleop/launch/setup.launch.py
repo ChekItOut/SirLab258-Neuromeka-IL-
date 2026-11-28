@@ -7,6 +7,8 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.substitutions import FindPackageShare
 
+from capstone_teleop.device_config import load_devices
+
 
 def include_launch(name, arguments):
     return IncludeLaunchDescription(
@@ -23,19 +25,12 @@ def include_launch(name, arguments):
 
 def generate_launch_description():
     indy_ip = LaunchConfiguration('indy_ip')
-    mark7_device = LaunchConfiguration('mark7_device')
 
     return LaunchDescription([
         DeclareLaunchArgument(
             'indy_ip',
-            default_value='192.168.1.10',
+            default_value=load_devices()['indy_ip'],
             description='Indy7 controller IP',
-        ),
-
-        DeclareLaunchArgument(
-            'mark7_device',
-            default_value='/dev/ttyACM0',
-            description='Mark7 serial device',
         ),
 
         include_launch(
@@ -45,7 +40,7 @@ def generate_launch_description():
 
         include_launch(
             'grip.launch.py',
-            {'mark7_device': mark7_device},
+            {},
         ),
 
         include_launch(

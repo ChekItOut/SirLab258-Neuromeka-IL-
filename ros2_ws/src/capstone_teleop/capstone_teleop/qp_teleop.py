@@ -6,6 +6,7 @@ import time
 import numpy as np
 import rclpy
 
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import Joy, JointState
 from indy_interfaces.srv import IndyService
@@ -13,14 +14,14 @@ from std_srvs.srv import Trigger
 from std_msgs.msg import Float64, String
 
 from neuromeka import IndyDCP3
+from neuromeka.proto import common_msgs
 
 from .qp_core import (
     JOINT_MAX_DEG,
     JOINT_MIN_DEG,
     qp_step,
-    shape_axis,
-    shape_trigger,
 )
+from .device_config import load_devices
 from .input_profile import MotionProfile
 
 
@@ -28,13 +29,22 @@ MSG_RECOVER = 1
 MSG_MOVE_ZERO = 3
 MSG_TELE_JOINT_RLT = 7
 MSG_TELE_STOP = 8
+HOME_TIMEOUT_S = 60.0
+AUTO_ARM_TIMEOUT_S = 5.0
+
+
+def require_sdk_success(result, command):
+    response = result.get('response', result)
+    if str(response.get('code')) != '0':
+        raise RuntimeError(f'{command} rejected or unconfirmed: {response}')
 
 
 class QPTeleop(Node):
     def __init__(self):
         super().__init__('qp_teleop')
 
-        self.declare_parameter('indy_ip', '192.168.1.10')
+        self.declare_parameter('indy_ip', load_devices()['indy_ip'])
+        self.auto_arm_enabled = self.declare_parameter('auto_arm', True).value
         self.declare_parameter('control_hz', 30.0)
         self.declare_parameter('linear_step_mm', 5.0)
         self.declare_parameter('linear_step_delta_mm', 0.25)
@@ -235,15 +245,20 @@ class QPTeleop(Node):
             self.publish_status,
         )
         self.mode_future = None
+        self.stop_required = False
         self.arming = False
         self.waiting_for_fresh_joint = False
         self.arm_token = 0
 
         # Auto-arm is allowed only at startup and after CAPSTONE HOME.
         # Actual ARM waits for fresh robot state and neutral Xbox input.
-        self.auto_arm_pending = True
+        self.auto_arm_pending = self.auto_arm_enabled
         self.auto_arm_reason = 'startup'
-        self.home_rearm_pending = False
+        self.home_deadline = None
+        self.home_move_accepted_at = None
+        self.auto_arm_deadline = None
+        self.arm_confirmed_at = None
+        self.operator_disarmed = False
 
         self.create_subscription(
             Joy,
@@ -343,20 +358,6 @@ class QPTeleop(Node):
                 'trigger_exponent must be > 0'
             )
 
-    def _shape_axis(self, value):
-        return shape_axis(
-            value,
-            deadzone=self.stick_deadzone,
-            exponent=self.stick_exponent,
-        )
-
-    def _shape_trigger(self, value):
-        return shape_trigger(
-            value,
-            deadzone=self.trigger_deadzone,
-            exponent=self.trigger_exponent,
-        )
-
     def joint_callback(self, msg):
         lookup = {
             name: position
@@ -386,14 +387,28 @@ class QPTeleop(Node):
         # Joint-state publication can pause during that transition.
         # Finish ARM only after a fresh state arrives again.
         if self.arming and self.waiting_for_fresh_joint:
+            if self.auto_arm_deadline is not None:
+                if time.monotonic() >= self.auto_arm_deadline:
+                    self.disarm('automatic ARM timed out')
+                    return
+                if self.last_joy_time is None or self.last_joy_time <= self.arm_confirmed_at:
+                    return
+                if not self.auto_arm_inputs_ready() or not self.indy_service_client.service_is_ready():
+                    self.disarm('automatic ARM lost neutral input or controller communication')
+                    return
+            else:
+                self.last_joy_time = time.monotonic()
+
             self.origin_joint = self.joint_deg.copy()
             self.relative_joint.fill(0.0)
             self.motion_profile.reset()
-            self.last_joy_time = time.monotonic()
 
             self.waiting_for_fresh_joint = False
             self.arming = False
             self.armed = True
+            self.auto_arm_deadline = None
+            self.arm_confirmed_at = None
+            self.operator_disarmed = False
 
             self.get_logger().warning(
                 'QP TELEOP ARMED'
@@ -448,7 +463,7 @@ class QPTeleop(Node):
 
         # Share remains the normal QP ARM/DISARM button.
         if not view and share and not self.last_share:
-            if self.armed:
+            if self.armed or self.arming:
                 self.disarm('operator')
             else:
                 self.arm()
@@ -551,31 +566,68 @@ class QPTeleop(Node):
                 f'Gripper {label} service failed: {exc}'
             )
 
+    def transition_pending(self):
+        return self.mode_future is not None or self.command_future is not None
+
+    def motion_stopped(self, *, completing_home=False):
+        motion = self.indy.get_motion_data()
+        # RTDE may omit the optional response on successful reads.
+        if 'response' in motion:
+            require_sdk_success(motion, 'get_motion_data')
+        if completing_home and motion.get('traj_state') in (
+            common_msgs.TRAJ_ERROR, common_msgs.TRAJ_CANCELLING,
+        ):
+            raise RuntimeError('Controller reported a failed or cancelled HOME trajectory')
+        return (
+            motion['is_in_motion'] is False
+            and motion['is_stopping'] is False
+            and motion['motion_queue_size'] == 0
+        )
+
+    def confirm_teleop_stopped(self, *, completing_home=False):
+        state = self.indy.get_control_data()
+        if 'response' in state:
+            require_sdk_success(state, 'get_control_data')
+        mode = state['op_state']
+        moving_home = completing_home and mode in (common_msgs.OP_MOVING, common_msgs.TRAJ_MOVING)
+        if mode != common_msgs.OP_IDLE and not moving_home:
+            raise RuntimeError(f'Controller has not confirmed Idle (op_state={mode})')
+        stopped = self.motion_stopped(completing_home=completing_home)
+        # The motion flags and controller mode can settle on different samples.
+        if moving_home or not stopped:
+            if completing_home:
+                return False
+            raise RuntimeError('Controller has not confirmed idle and stopped')
+        self.stop_required = False
+        return True
+
+    def clear_auto_arm_request(self):
+        self.auto_arm_pending = False
+        self.home_deadline = None
+        self.home_move_accepted_at = None
+
+    def home_timed_out(self, now):
+        if self.home_deadline is None or now < self.home_deadline:
+            return False
+        self.clear_auto_arm_request()
+        self.get_logger().error('HOME timed out; automatic ARM cancelled')
+        return True
+
     def request_capstone_home(self):
         # HOME must run outside TELE_OP.
         # Rearming is scheduled again only after HOME command succeeds.
-        self.auto_arm_pending = False
-        self.home_rearm_pending = False
-
-        if self.armed or self.arming:
-            # HOME sends its own TELE_STOP request below.
-            # Update local state only, avoiding a duplicate stop request.
-            self._set_disarmed_state('capstone home')
-
+        if self.transition_pending():
+            self.get_logger().warning('Robot command already in progress')
+            return
+        self.clear_auto_arm_request()
         if not self.indy_service_client.service_is_ready():
-            self.get_logger().error(
-                'Cannot move HOME: /indy_srv unavailable'
-            )
+            self.get_logger().error('Cannot move HOME: /indy_srv unavailable')
             return
 
-        if (
-            self.command_future is not None
-            and not self.command_future.done()
-        ):
-            self.get_logger().warning(
-                'Robot command already in progress'
-            )
-            return
+        self.home_deadline = time.monotonic() + HOME_TIMEOUT_S
+        if self.armed or self.arming:
+            self._set_disarmed_state('capstone home')
+        self.stop_required = True
 
         # First make sure TELE_OP has fully stopped.
         request = IndyService.Request()
@@ -585,29 +637,27 @@ class QPTeleop(Node):
             'Preparing CAPSTONE HOME...'
         )
 
-        self.command_future = (
-            self.indy_service_client.call_async(request)
-        )
-        self.command_future.add_done_callback(
-            self.capstone_home_after_stop
-        )
+        try:
+            self.command_future = self.indy_service_client.call_async(request)
+            self.command_future.add_done_callback(self.capstone_home_after_stop)
+        except Exception as exc:
+            self.clear_auto_arm_request()
+            self.get_logger().error(f'Could not request TELE_OP stop before HOME: {exc}')
 
     def capstone_home_after_stop(self, future):
+        if self.command_future is not future:
+            return
+        self.command_future = None
+        if self.home_deadline is None or self.home_timed_out(time.monotonic()):
+            return
         try:
             response = future.result()
 
             if not response.success:
-                self.get_logger().error(
-                    'Could not stop TELE_OP before HOME'
-                )
-                return
+                raise RuntimeError(f'Could not stop TELE_OP before HOME: {response.message}')
 
-            motion = self.indy.get_motion_data()
-
-            if motion.get('is_in_motion', False):
-                self.get_logger().error(
-                    'Cannot move HOME: robot still moving'
-                )
+            self.confirm_teleop_stopped()
+            if self.home_timed_out(time.monotonic()):
                 return
 
             self.get_logger().warning(
@@ -615,26 +665,31 @@ class QPTeleop(Node):
                 f'{self.capstone_home_joint_deg}'
             )
 
-            self.indy.movej(
+            result = self.indy.movej(
                 jtarget=self.capstone_home_joint_deg,
                 vel_ratio=self.capstone_home_vel_ratio,
                 acc_ratio=self.capstone_home_acc_ratio,
             )
 
-            self.home_rearm_pending = True
-            self.auto_arm_reason = 'CAPSTONE HOME complete'
-            self.auto_arm_pending = True
+            require_sdk_success(result, 'movej HOME')
+            now = time.monotonic()
+            if self.home_timed_out(now):
+                return
+            if self.auto_arm_enabled and not self.operator_disarmed:
+                self.home_move_accepted_at = now
+                self.auto_arm_reason = 'CAPSTONE HOME complete'
+                self.auto_arm_pending = True
+            else:
+                self.clear_auto_arm_request()
 
         except Exception as exc:
+            self.clear_auto_arm_request()
             self.get_logger().error(
                 f'CAPSTONE HOME failed: {exc}'
             )
 
     def request_robot_command(self, data, label):
-        if (
-            self.command_future is not None
-            and not self.command_future.done()
-        ):
+        if self.transition_pending():
             self.get_logger().warning(
                 'Robot command already in progress'
             )
@@ -647,14 +702,14 @@ class QPTeleop(Node):
             return
 
         # Recover/Zero must not race with active QP TELE_OP.
-        self.auto_arm_pending = False
-        self.home_rearm_pending = False
+        self.clear_auto_arm_request()
 
         if self.armed or self.arming:
             self._set_disarmed_state(
                 f'{label.lower()} command'
             )
 
+        self.stop_required = True
         stop_request = IndyService.Request()
         stop_request.data = MSG_TELE_STOP
 
@@ -662,20 +717,16 @@ class QPTeleop(Node):
             f'Preparing {label}: stopping TELE_OP first...'
         )
 
-        self.command_future = (
-            self.indy_service_client.call_async(stop_request)
-        )
-
-        self.command_future.add_done_callback(
-            lambda future, command_data=data, command=label:
-                self.robot_command_after_stop(
-                    future,
-                    command_data,
-                    command,
-                )
-        )
+        try:
+            self.command_future = self.indy_service_client.call_async(stop_request)
+            self.command_future.add_done_callback(
+                lambda future: self.robot_command_after_stop(future, data, label)
+            )
+        except Exception as exc:
+            self.get_logger().error(f'Could not request TELE_OP stop before {label}: {exc}')
 
     def robot_command_after_stop(self, future, data, label):
+        self.command_future = None
         try:
             response = future.result()
 
@@ -685,13 +736,7 @@ class QPTeleop(Node):
                 )
                 return
 
-            motion = self.indy.get_motion_data()
-
-            if motion.get('is_in_motion', False):
-                self.get_logger().error(
-                    f'Cannot run {label}: robot still moving'
-                )
-                return
+            self.confirm_teleop_stopped()
 
             request = IndyService.Request()
             request.data = data
@@ -718,6 +763,7 @@ class QPTeleop(Node):
             )
 
     def robot_command_done(self, future, label):
+        self.command_future = None
         try:
             response = future.result()
 
@@ -742,90 +788,52 @@ class QPTeleop(Node):
             and self.motion_profile.neutral(joy.axes, joy.buttons)
         )
 
-    def check_auto_arm(self):
-        if not self.auto_arm_pending:
-            return
-
-        if self.armed or self.arming:
-            return
-
+    def auto_arm_inputs_ready(self):
         now = time.monotonic()
-
-        # Require a live controller.
-        if (
-            self.latest_joy is None
-            or self.last_joy_time is None
-            or now - self.last_joy_time > 0.5
-        ):
-            return
-
-        # Require a fresh robot state.
-        if (
-            self.joint_deg is None
-            or self.last_joint_time is None
-            or now - self.last_joint_time > 0.5
-        ):
-            return
-
-        if not self.indy_service_client.service_is_ready():
-            return
-
-        # Never automatically ARM while the operator is touching
-        # a motion control or button.
-        if not self.xbox_is_neutral():
-            return
-
-        if self.home_rearm_pending:
-            try:
-                motion = self.indy.get_motion_data()
-            except Exception as exc:
-                self.get_logger().error(
-                    f'Cannot verify HOME completion: {exc}'
-                )
-                return
-
-            if motion.get('is_in_motion', False):
-                return
-
-            target = np.asarray(
-                self.capstone_home_joint_deg,
-                dtype=float,
-            )
-
-            error_deg = np.max(
-                np.abs(self.joint_deg - target)
-            )
-
-            # Do not re-enter TELE_OP until the robot has actually
-            # arrived at the requested HOME pose.
-            if error_deg > 0.5:
-                return
-
-            self.home_rearm_pending = False
-
-        reason = self.auto_arm_reason
-
-        # Consume the automatic request before entering ARM.
-        # If ARM itself fails, the operator can still use Share.
-        self.auto_arm_pending = False
-
-        self.get_logger().warning(
-            f'AUTO ARM: {reason}'
+        return (
+            self.last_joy_time is not None
+            and now - self.last_joy_time <= 0.5
+            and self.joint_deg is not None
+            and np.all(np.isfinite(self.joint_deg))
+            and self.last_joint_time is not None
+            and now - self.last_joint_time <= 0.5
+            and self.xbox_is_neutral()
         )
 
-        self.arm()
+    def check_auto_arm(self):
+        now = time.monotonic()
+        self.home_timed_out(now)
+        if self.home_deadline is not None and not self.indy_service_client.service_is_ready():
+            self.clear_auto_arm_request()
+            self.stop_required = True
+            self.get_logger().error('HOME automatic ARM cancelled: /indy_srv unavailable')
+            return
+        if self.auto_arm_deadline is not None:
+            if now >= self.auto_arm_deadline:
+                self.disarm('automatic ARM timed out')
+            elif not self.indy_service_client.service_is_ready():
+                self.disarm('automatic ARM lost /indy_srv')
+            return
+        if self.auto_arm_enabled and self.auto_arm_pending:
+            self.arm(automatic=True)
 
-    def arm(self):
-        if self.armed or self.arming:
+    def arm(self, *, automatic=False):
+        if self.armed or self.arming or self.transition_pending():
             return
 
-        if self.joint_deg is None:
+        completing_home = self.home_deadline is not None
+        if completing_home and not automatic:
+            self.get_logger().warning('Cannot arm while HOME completion is pending')
+            return
+        if automatic and not completing_home and not self.auto_arm_inputs_ready():
+            return
+        if not automatic and self.joint_deg is None:
             self.get_logger().error(
                 'Cannot arm: no /joint_states yet'
             )
             return
 
-        if (
+        if not automatic and (
             self.last_joint_time is None
             or time.monotonic() - self.last_joint_time > 0.5
         ):
@@ -835,23 +843,54 @@ class QPTeleop(Node):
             return
 
         if not self.indy_service_client.service_is_ready():
-            self.get_logger().error(
-                'Cannot arm: /indy_srv is not available'
-            )
+            if completing_home:
+                self.clear_auto_arm_request()
+                self.stop_required = True
+                self.get_logger().error('HOME automatic ARM cancelled: /indy_srv unavailable')
+            elif not automatic:
+                self.get_logger().error('Cannot arm: /indy_srv is not available')
             return
 
         try:
-            self.indy.set_teleop_params(
+            if not self.confirm_teleop_stopped(completing_home=completing_home):
+                return
+            if automatic and not self.auto_arm_inputs_ready():
+                return
+            if completing_home and (
+                self.last_joint_time <= self.home_move_accepted_at
+                or not np.all(np.abs(self.joint_deg - self.capstone_home_joint_deg) <= 0.5)
+            ):
+                return
+            if self.home_timed_out(time.monotonic()):
+                return
+
+            result = self.indy.set_teleop_params(
                 smooth_factor=self.teleop_smooth_factor,
                 cutoff_freq=self.teleop_cutoff_freq,
                 error_gain=self.teleop_error_gain,
             )
+            require_sdk_success(result, 'set_teleop_params')
         except Exception as exc:
+            if completing_home:
+                self.stop_required = True
+            if automatic:
+                self.clear_auto_arm_request()
             self.get_logger().error(
-                f'Could not set teleop parameters: {exc}'
+                f'Cannot arm: {exc}'
             )
             return
 
+        now = time.monotonic()
+        if self.home_timed_out(now):
+            return
+        if automatic:
+            if not self.auto_arm_inputs_ready():
+                return
+            self.auto_arm_deadline = now + AUTO_ARM_TIMEOUT_S
+            if completing_home:
+                self.auto_arm_deadline = min(self.auto_arm_deadline, self.home_deadline)
+            self.get_logger().warning(f'AUTO ARM: {self.auto_arm_reason}')
+        self.clear_auto_arm_request()
         self.arming = True
         self.arm_token += 1
         token = self.arm_token
@@ -866,54 +905,60 @@ class QPTeleop(Node):
             'QP TELEOP ARMING...'
         )
 
-        self.mode_future = (
-            self.indy_service_client.call_async(request)
-        )
-
-        self.mode_future.add_done_callback(
-            lambda future, t=token:
-                self.arm_done(future, t)
-        )
+        self.stop_required = True
+        try:
+            self.mode_future = self.indy_service_client.call_async(request)
+            self.mode_future.add_done_callback(
+                lambda future: self.arm_done(future, token)
+            )
+        except Exception as exc:
+            self._set_disarmed_state('TELE_OP request failed')
+            self.get_logger().error(f'Could not request TELE_OP: {exc}')
 
     def arm_done(self, future, token):
+        if self.mode_future is not future:
+            return
+        self.mode_future = None
         if token != self.arm_token:
+            # Share or the automatic timeout cancelled ARM while this request was in flight.
+            self.request_teleop_stop()
+            return
+        if self.auto_arm_deadline is not None and time.monotonic() >= self.auto_arm_deadline:
+            self.disarm('automatic ARM timed out')
             return
 
         try:
             response = future.result()
-
             if not response.success:
-                self.arming = False
-                self.get_logger().error(
-                    f'Could not enter joint-relative TELE_OP: '
-                    f'{response.message}'
-                )
-                return
-
+                raise RuntimeError(response.message)
         except Exception as exc:
-            self.arming = False
-            self.get_logger().error(
-                f'Teleop start service failed: {exc}'
-            )
+            self.get_logger().error(f'Could not enter joint-relative TELE_OP: {exc}')
+            if self.auto_arm_deadline is not None:
+                self.disarm('automatic ARM failed')
+            else:
+                self._set_disarmed_state('TELE_OP start failed')
             return
 
         # Do NOT check joint-state freshness here.
         # The official driver may pause its joint-state timer while
         # servicing the TELE_OP transition.
         #
-        # joint_callback() will complete ARM as soon as the next
-        # fresh robot state arrives.
+        # Complete ARM after fresh robot state and, for automatic ARM, fresh neutral Joy.
+        self.arm_confirmed_at = time.monotonic()
         self.waiting_for_fresh_joint = True
 
-        self.get_logger().info(
-            'TELE_OP ready; waiting for fresh /joint_states'
-        )
+        if self.auto_arm_deadline is not None:
+            self.get_logger().info('TELE_OP ready; waiting for fresh /joint_states and neutral Joy')
+        else:
+            self.get_logger().info('TELE_OP ready; waiting for fresh /joint_states')
 
     def _set_disarmed_state(self, reason):
         # Invalidate any pending ARM callback immediately.
         self.arm_token += 1
         self.arming = False
         self.waiting_for_fresh_joint = False
+        self.auto_arm_deadline = None
+        self.arm_confirmed_at = None
         self.armed = False
         self.relative_joint.fill(0.0)
         self.motion_profile.reset()
@@ -926,23 +971,46 @@ class QPTeleop(Node):
         if not self.armed and not self.arming:
             return
 
+        if reason == 'operator':
+            self.operator_disarmed = True
+        wait_for_arm_reply = self.arming and self.mode_future is not None
+        self.clear_auto_arm_request()
         self._set_disarmed_state(reason)
+        self.stop_required = True
+        if not wait_for_arm_reply:
+            self.request_teleop_stop()
 
+    def request_teleop_stop(self):
         if self.indy_service_client.service_is_ready():
             request = IndyService.Request()
             request.data = MSG_TELE_STOP
-
-            self.mode_future = (
-                self.indy_service_client.call_async(request)
-            )
-        else:
-            # Safety fallback if ROS service is unavailable.
             try:
-                self.indy.stop_teleop()
+                self.mode_future = self.indy_service_client.call_async(request)
+                self.mode_future.add_done_callback(self.stop_done)
+                return
             except Exception as exc:
-                self.get_logger().error(
-                    f'stop_teleop fallback failed: {exc}'
-                )
+                self.get_logger().error(f'Could not request TELE_OP stop: {exc}')
+        self.stop_with_sdk()
+
+    def stop_done(self, future):
+        self.mode_future = None
+        try:
+            response = future.result()
+            if not response.success:
+                raise RuntimeError(response.message)
+            self.confirm_teleop_stopped()
+        except Exception as exc:
+            self.get_logger().error(f'TELE_OP stop could not be verified: {exc}')
+
+    def stop_with_sdk(self):
+        try:
+            require_sdk_success(self.indy.stop_teleop(), 'stop_teleop')
+            if self.transition_pending():
+                raise RuntimeError('ROS controller transition is still pending')
+            self.confirm_teleop_stopped()
+            self.get_logger().info('Controller confirms idle and stopped')
+        except Exception as exc:
+            self.get_logger().error(f'TELE_OP stop could not be verified: {exc}')
 
     def control_loop(self):
         if not self.armed:
@@ -1053,11 +1121,12 @@ class QPTeleop(Node):
             return
 
         try:
-            self.indy.movetelej_rel(
+            result = self.indy.movetelej_rel(
                 jpos=candidate_relative.tolist(),
                 vel_ratio=self.vel_ratio,
                 acc_ratio=self.acc_ratio,
             )
+            require_sdk_success(result, 'movetelej_rel')
 
         except Exception as exc:
             self.get_logger().error(
@@ -1069,8 +1138,7 @@ class QPTeleop(Node):
         self.relative_joint = candidate_relative
 
     def shutdown(self):
-        self.auto_arm_pending = False
-        self.home_rearm_pending = False
+        self.clear_auto_arm_request()
 
         if self.armed or self.arming:
             self._set_disarmed_state('node shutdown')
@@ -1083,32 +1151,26 @@ class QPTeleop(Node):
             self.relative_joint.fill(0.0)
             self.motion_profile.reset()
 
-        # Final synchronous stop guard.
-        # Do not rely on an async ROS service while destroying the node.
-        try:
-            self.indy.stop_teleop()
-            self.get_logger().info(
-                'TELE_OP stop confirmed for node shutdown'
-            )
-        except Exception as exc:
-            self.get_logger().error(
-                f'Final stop_teleop failed: {exc}'
-            )
+        if self.stop_required:
+            self.stop_with_sdk()
 
 
 def main(args=None):
     rclpy.init(args=args)
 
-    node = QPTeleop()
-
+    node = None
     try:
+        node = QPTeleop()
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        node.shutdown()
-        node.destroy_node()
-        rclpy.shutdown()
+        try:
+            if node is not None:
+                node.shutdown()
+                node.destroy_node()
+        finally:
+            rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

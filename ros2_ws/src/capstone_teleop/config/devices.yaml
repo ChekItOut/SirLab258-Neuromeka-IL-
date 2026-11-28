@@ -1,0 +1,8 @@
+indy_ip: 192.168.1.114
+cam1_serial: '317222074298'
+cam2_serial: '844212071939'
+camera_namespace: camera
+# RealSense 4.57.7 declares this device's manual exposure as a double (FW 5.9.2).
+# Preserve the vendor value of 8500 and use its default type on other devices.
+depth_exposure_overrides:
+  '844212071939': '8500.0'

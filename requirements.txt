@@ -1,3 +1,4 @@
+# Robot SDK used by the official driver and QP teleop.
 neuromeka==3.4.2.2
+# Array math and bounded least squares for the QP and Xbox input.
 numpy==1.26.4
-empy==3.3.4

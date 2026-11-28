@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 
+import fcntl
 import os
 import termios
 
 import rclpy
 from rclpy.node import Node
 from std_srvs.srv import Trigger
+
+from .device_config import default_device
 
 
 HAND_BOTH = 0xFF
@@ -71,7 +74,7 @@ class Mark7Node(Node):
     def __init__(self):
         super().__init__('mark7_node')
 
-        self.declare_parameter('device', '/dev/ttyACM0')
+        self.declare_parameter('device', default_device())
         self.declare_parameter('speed_raw', 50)
         self.declare_parameter('current_raw', 100)
 
@@ -110,6 +113,20 @@ class Mark7Node(Node):
             os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK,
         )
 
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.configure_serial(fd)
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise RuntimeError(f'Mark7 serial device already in use: {device}') from exc
+        except Exception:
+            os.close(fd)
+            raise
+
+        return fd
+
+    @staticmethod
+    def configure_serial(fd):
         attrs = termios.tcgetattr(fd)
 
         # raw-like mode
@@ -143,8 +160,6 @@ class Mark7Node(Node):
             fd,
             termios.TCIOFLUSH,
         )
-
-        return fd
 
     @staticmethod
     def steps_to_raw(steps):

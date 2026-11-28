@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)"
+
+usage() {
+    cat <<'USAGE'
+Usage: indy [driver|teleop] [name:=value ...] [--show-args]
+  indy          Indy7 + Mark7 + Xbox QP + GUI
+  indy driver   Indy7 driver + robot state publisher
+  indy teleop   Xbox QP + GUI
+Options include indy_ip:=<IP>, mark7_device:=<device> (full stack)
+and auto_arm:=false (full stack or teleop). Use --show-args for details.
+USAGE
+}
+
+case "${1:-}" in
+    driver) launch_file=indy.launch.py; shift ;;
+    teleop) launch_file=xbox.launch.py; shift ;;
+    *) launch_file=setup.launch.py ;;
+esac
+
+inspect_only=false
+expect_option_value=false
+for arg in "$@"; do
+    if [[ "$expect_option_value" == true ]]; then
+        expect_option_value=false
+        continue
+    fi
+    case "$arg" in
+        help|-h|--help) usage; exit 0 ;;
+        -s|--show-args|--show-arguments|-p|--print|--print-description) inspect_only=true ;;
+        -n|--noninteractive|-d|--debug|-a|--show-all-subprocesses-output) ;;
+        --launch-prefix|--launch-prefix-filter) expect_option_value=true ;;
+        --launch-prefix=*|--launch-prefix-filter=*) ;;
+        ?*:=*) ;;
+        *) echo "잘못된 indy 인자: $arg" >&2; usage >&2; exit 2 ;;
+    esac
+done
+if [[ "$expect_option_value" == true ]]; then
+    usage >&2
+    exit 2
+fi
+
+source "$ROOT/scripts/setup_env.sh"
+if [[ "$inspect_only" == false ]]; then
+    mkdir -p "$ROOT/tmp/run"
+    if [[ "$launch_file" != xbox.launch.py ]]; then
+        exec 8>"$ROOT/tmp/run/indy_driver"
+        flock -n 8 || { echo "Capstone Indy 드라이버 명령이 이미 실행 중입니다." >&2; exit 1; }
+    fi
+    if [[ "$launch_file" != indy.launch.py ]]; then
+        exec 9>"$ROOT/tmp/run/indy_teleop"
+        flock -n 9 || { echo "Capstone Xbox Teleop 명령이 이미 실행 중입니다." >&2; exit 1; }
+    fi
+fi
+
+exec ros2 launch capstone_teleop "$launch_file" "$@"

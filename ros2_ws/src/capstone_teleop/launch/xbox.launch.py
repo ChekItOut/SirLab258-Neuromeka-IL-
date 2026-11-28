@@ -2,7 +2,10 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
+
+from capstone_teleop.device_config import load_devices
 
 
 def generate_launch_description():
@@ -17,8 +20,15 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'indy_ip',
-            default_value='192.168.1.10',
+            default_value=load_devices()['indy_ip'],
             description='Indy7 controller IP',
+        ),
+
+        DeclareLaunchArgument(
+            'auto_arm',
+            default_value='true',
+            choices=['true', 'false'],
+            description='Automatically arm at startup and after verified Home',
         ),
 
         Node(
@@ -35,7 +45,10 @@ def generate_launch_description():
             output='screen',
             parameters=[
                 teleop_config,
-                {'indy_ip': indy_ip},
+                {
+                    'indy_ip': indy_ip,
+                    'auto_arm': ParameterValue(LaunchConfiguration('auto_arm'), value_type=bool),
+                },
             ],
         ),
 

@@ -28,6 +28,10 @@ ros2_ws/log/
 # Runtime / temporary
 # ------------------------------------------------------------
 *.log
+*.bak
+.env
+.env.*
+!.env.example
 tmp/
 teleop_params_backup.json
 
