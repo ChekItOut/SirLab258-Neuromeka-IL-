@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from dataclasses import asdict, dataclass, replace
 from fcntl import LOCK_EX, LOCK_NB, flock
 from functools import partial
@@ -16,7 +17,7 @@ from types import MappingProxyType
 
 import grpc
 import numpy as np
-from data_collector.collector import DataCollectionScheduler
+from data_collector.collector import DataCollectionScheduler, TeleopDataCollector
 from helper.extra_utils import ROBOT_STATE
 from helper.config_utils import EXTRA_CONFIG
 from neuromeka import StopCategory, common_msgs, control_msgs
@@ -28,6 +29,7 @@ from .xbox import OperatorRequest, TrackingLimit, rpy_matrix
 
 _LOG = logging.getLogger(__name__)
 _ARM_READBACK_S = 0.2  # Official Controller.set_teleop() waits this long after StartTeleOp.
+_ARM_IDLE_MESSAGE = "ARM 진입 실패. Idle·정지 확인. Share로 다시 ARM할 수 있습니다."
 _ENTRY_READBACK_S = 0.2
 _GA12_CONTROL_VERSIONS = ("3.3.2-GA12", "3.3.2-GA12 [2026.09.15]")
 _STOP_OR_RECOVERY = frozenset((common_msgs.OP_SYSTEM_OFF, common_msgs.OP_VIOLATE, common_msgs.OP_COLLISION,
@@ -43,6 +45,23 @@ class _OperatorDisarmed(Exception):
 
 class _WorkStartRouteLocked(Exception):
     """An operator-requested MoveJ has no field-approved route from the measured pose."""
+
+
+class _EpisodeFiles:
+    """Give the pinned HDF5 and visualization routines ownership of a finished trajectory only."""
+
+    save_data_buffer = TeleopDataCollector.save_data_buffer
+    visualize_last_data = TeleopDataCollector.visualize_last_data
+
+    def __init__(self, collector):
+        self.DATA_DIR, self.DATA_VIZ_DIR = collector.DATA_DIR, collector.DATA_VIZ_DIR
+        self.robot_ids, self.robot_config = collector.robot_ids, collector.robot_config
+        self.data_collector_config = collector.data_collector_config
+        self.traj_num = collector.traj_num
+        self.traj, collector.traj = collector.traj, dict.fromkeys(collector.data_types)
+
+    def init_data_buffer(self):
+        """Keep the snapshot through registration. The live implementation also resets Xbox."""
 
 
 def _vector(value, size):
@@ -274,6 +293,7 @@ class _GuardedScheduler(DataCollectionScheduler):
         self.dataset = None
         self.episode_result = ""
         self.saving_episode = False
+        self._writer = self._save_future = self._saving_files = None
         self.latest_robot_state = None
         self.phase = "disarmed"
         self.error = None
@@ -496,7 +516,8 @@ class _GuardedScheduler(DataCollectionScheduler):
             print("ARM verified. Menu starts/ends an episode; Share stops and discards it.")
 
     def _arm(self, *, automatic=False):
-        if self.phase != "disarmed" or self.shutdown or self.pending_episode or self.saving_episode:
+        if (self.phase != "disarmed" or self.shutdown
+                or ((self.pending_episode or self.saving_episode) and (automatic or not self.operational_team))):
             return False
 
         def neutral():
@@ -551,11 +572,15 @@ class _GuardedScheduler(DataCollectionScheduler):
                     self._teleop_event("arm_readback", **observation)
                     _LOG.warning("ARM +%.1f ms state %s", (monotonic() - self._arm_request_at) * 1000,
                                  observation)
-            retryable = retryable and (verified or observation["op_state"] == ROBOT_STATE.IDLE)
+            idle = observation["op_state"] == ROBOT_STATE.IDLE
+            # GA12 can report the requested Joint Relative method before RAW mode takes effect.
+            entering = (self.operational_team and observation["method_ok"] is True
+                        and observation["mode"] == control_msgs.TELE_INACTIVE)
+            retryable = retryable and (verified or idle or entering)
             if not readback_due:
                 return False
             confirmed = verified
-            return confirmed or retryable
+            return confirmed or (retryable and idle)
 
         def ready_to_start():
             require_neutral()
@@ -603,6 +628,18 @@ class _GuardedScheduler(DataCollectionScheduler):
                 if confirmed:
                     break
             if not confirmed:
+                # Both acknowledged starts returned to Idle. Only this clean entry failure
+                # can hand control back to the operator after the normal stop procedure.
+                if self.operational_team and ready_to_start():
+                    self._require_ready_drives(check_controller=True)
+                    self._end_motion()
+                    if self.phase == "disarmed" and self.stop_confirmed:
+                        self._manual_disarm = True
+                        self.episode_result = _ARM_IDLE_MESSAGE
+                        self._teleop_event("arm_entry_idle", idle_stop_confirmed=True)
+                        _LOG.warning("%s", self.episode_result)
+                        return False
+                    raise RuntimeError(self.error or "ARM stop unconfirmed")
                 raise TimeoutError(f"{self._mode_name} mode unconfirmed")
             require_neutral()
             if self._team is not None:
@@ -616,6 +653,8 @@ class _GuardedScheduler(DataCollectionScheduler):
             self._last_target = self._last_joint_target = self._sent_at = None
             self._last_joint_ack_at = None
             self._auto_arm_pending = self._manual_disarm = False
+            if self.episode_result == _ARM_IDLE_MESSAGE:
+                self.episode_result = ""
             if self.operational_team:
                 self.xbox.set_recording_active(False)
             self._last_requested_tcp = None
@@ -1001,7 +1040,7 @@ class _GuardedScheduler(DataCollectionScheduler):
             raise _OperatorDisarmed
         if not device["valid"]:
             raise RuntimeError("Xbox input unavailable during team teleop")
-        toggle = device["button"]
+        toggle = device["button"] and not (self.pending_episode or self.saving_episode)
         recording = self.xbox.recording_active
         returning_home = request is OperatorRequest.HOME
         if recording and toggle and not returning_home:
@@ -1015,7 +1054,7 @@ class _GuardedScheduler(DataCollectionScheduler):
                 self._raise_tracking_stall(None, {"op_state": state["op_state"]}, stopping=True)
             if returning_home:
                 self.home(request)
-                return
+                return request
         if toggle:
             if recording:
                 self.xbox.set_recording_active(False)
@@ -1037,10 +1076,10 @@ class _GuardedScheduler(DataCollectionScheduler):
         self._send_tcp(self._frame_state["p"])
         self._move_gripper("thread", {robot_id: self.xbox.gripper})
 
-    def exec_collection(self, mode="current"):
+    def exec_collection(self, mode="current", *, read_decision=None):
         if mode == "start":
             return self.home()  # Home then require a new Share edge. No automatic ARM.
-        if (mode != "current" or self.phase != "armed" or self.pending_episode
+        if (mode != "current" or self.phase != "armed" or (self.pending_episode and not self.operational_team)
                 or self._collection_triggered or self.shutdown):
             return False
         self._collection_triggered = True
@@ -1049,21 +1088,30 @@ class _GuardedScheduler(DataCollectionScheduler):
                 self._stall_detector = TrackingStallDetector(self.robot_config.control_dt)
             if self._release_trace is not None:
                 self._release_trace.begin_episode()
-            if self._recording_timing is not None:
+            if self._recording_timing is not None and not (self.pending_episode or self.saving_episode):
                 self._recording_timing.reset()
             if self.operational_team:
                 self.exec_start_movement()
                 while self._collection_triggered:
                     started = monotonic()
-                    self._operational_tick()
+                    if self.pending_episode and read_decision is not None:
+                        read_decision()
+                    if self._operational_tick() is OperatorRequest.HOME and read_decision is not None:
+                        read_decision(drain=True)
+                    if self.saving_episode:
+                        self._finish_save()
                     if self._collection_triggered:
                         sleep(max(0., self.robot_config.control_dt - (monotonic() - started)))
             else:
                 self._collection_fn()  # Official loop in the foreground so exceptions propagate.
-            self.pending_episode = (self.phase == "disarmed" and self.stop_confirmed and not self.shutdown
-                                    and self.xbox.recording_finished and self.data_collector.traj_len > 0)
-            if self.operational_team and self.pending_episode:
-                self._auto_arm_pending = not self._manual_disarm
+            if (self.phase == "disarmed" and self.stop_confirmed and not self.shutdown
+                    and self.xbox.recording_finished and self.data_collector.traj_len > 0
+                    and not self.saving_episode):
+                self.pending_episode = True
+                if self.operational_team:
+                    self._auto_arm_pending = not self._manual_disarm
+                    if self._recording_timing is not None:
+                        self._recording_timing.frame = None
         except _OperatorDisarmed:
             if self.operational_team:
                 self._manual_disarm = True
@@ -1078,9 +1126,13 @@ class _GuardedScheduler(DataCollectionScheduler):
             if self._owned_motion is not None:
                 self._end_motion("Collector exited without stop")
             if self._release_trace is not None:
-                self._release_trace.finish_episode(frames=self.data_collector.traj_len, phase=self.phase,
+                buffered = self.data_collector.traj_len
+                if self.operational_team and (self.saving_episode or
+                                              (self.pending_episode and not self.xbox.recording_finished)):
+                    buffered = 0  # Free teleop after recording belongs to a different Trace attempt.
+                self._release_trace.finish_episode(frames=buffered, phase=self.phase,
                                                    error=self.error, stop_confirmed=self.stop_confirmed)
-            if not self.pending_episode:
+            if not (self.pending_episode or self.saving_episode):
                 if self.data_collector.traj_len:
                     self.episode_result = "Episode discarded before save."
                 elif self._team is not None and self.phase == "disarmed" and self.xbox.recording_finished:
@@ -1128,7 +1180,7 @@ class _GuardedScheduler(DataCollectionScheduler):
             return self._move_to_preset(request)
         if request is not OperatorRequest.HOME or self.xbox.recording_active:
             return False
-        if self.pending_episode:
+        if self.pending_episode or self.saving_episode:
             # A requested return must reach Home before disposition can resume teleop.
             self._auto_arm_pending = False
         try:
@@ -1164,7 +1216,7 @@ class _GuardedScheduler(DataCollectionScheduler):
             return False
         if (home is None or self.phase != "disarmed" or self.shutdown
                 or (self.pending_episode and not (self.operational_team and request is OperatorRequest.HOME))
-                or self.saving_episode or self._collection_triggered):
+                or (self.saving_episode and not self.operational_team) or self._collection_triggered):
             return False
         target = _P1_JOINTS_DEG if p1 else home.joints_deg
         name = _MOVEJ_NAMES.get(request, "Home")
@@ -1271,15 +1323,14 @@ class _GuardedScheduler(DataCollectionScheduler):
                              blending_type=blending_type), f"MoveJ {name}")
 
     def poll_operator(self):
-        if self.operational_team and (self.pending_episode or self.saving_episode):
-            return self._poll_paused_input(allow_home=self.pending_episode and not self.saving_episode)
-        if self._auto_arm_pending and self.phase == "disarmed":
+        if self._auto_arm_pending and self.phase == "disarmed" and not (self.pending_episode or self.saving_episode):
             self._arm(automatic=True)
             return
         request = self.xbox.poll_operator()
         if self.xbox.last_error is not None:
             self._end_motion(self.xbox.last_error)
         elif request is OperatorRequest.ARM:
+            self._auto_arm_pending = False
             self._arm()
         elif request is OperatorRequest.DISARM:
             if self.operational_team:
@@ -1287,19 +1338,17 @@ class _GuardedScheduler(DataCollectionScheduler):
             self._end_motion()
         elif request in (OperatorRequest.HOME, OperatorRequest.P1, OperatorRequest.WORK_START):
             self.home(request)
+            return request
 
-    def _poll_paused_input(self, *, allow_home=False):
+    def _poll_paused_input(self):
         if self.phase == "fault":
             return
-        request = self.xbox.poll_interruption(allow_home=allow_home)
+        request = self.xbox.poll_interruption()
         if self.xbox.last_error is not None:
             self._end_motion(self.xbox.last_error)
         elif request is OperatorRequest.DISARM:
             self._manual_disarm = True
             self._auto_arm_pending = False
-        elif request is OperatorRequest.HOME:
-            self.home(request)
-            return request
 
     def select_dataset(self, dataset):
         if (self.phase != "disarmed" or self.pending_episode or self._collection_triggered
@@ -1314,24 +1363,66 @@ class _GuardedScheduler(DataCollectionScheduler):
         self.episode_result = ""
         return True
 
-    def _save_episode(self, episode_id, frames):
-        self.data_collector.save_data_buffer()
-        if self._recording_timing is not None:
-            self._recording_timing.save(episode_id, frames)
-        if self.dataset is None:
-            self.data_collector.visualize_last_data()
+    def _episode_references(self):
+        home = self.limits.home
+        references = [] if home is None else [("home", home.joints_deg, home.tolerance_deg)]
+        if home is not None and self.xbox.enable_p1:
+            references.append(("p1", _P1_JOINTS_DEG, home.tolerance_deg))
+        if self._work_start_route is not None and self.xbox.enable_work_start:
+            start = self._work_start_route
+            references.append(("work_start", start.joints_deg, start.tolerance_deg))
+        return references
+
+    @staticmethod
+    def _save_episode(collector, timing, dataset, frames, references):
+        episode_id = collector.traj_num
+        if dataset is not None:
+            dataset.check_save(episode_id)
+            if not frames or len(timing.rows) != frames:
+                raise ValueError("Timing does not match the pending Episode")
+        collector.save_data_buffer()
+        if timing is not None:
+            timing.save(episode_id, frames)
+        try:
+            collector.visualize_last_data()
+        finally:
+            if dataset is not None:
+                dataset.register(episode_id, frames, timing.rows, references)
+        if isinstance(collector, _EpisodeFiles):
+            collector.traj.clear()
+
+    def _clear_episode(self):
+        if self.operational_team:
+            # Free teleop may already be running. init_data_buffer() also resets Xbox.
+            self.data_collector.traj = dict.fromkeys(self.data_collector.data_types)
+            self.data_collector.traj_len = 0
         else:
-            try:
-                self.data_collector.visualize_last_data()
-            finally:
-                home = self.limits.home
-                references = [] if home is None else [("home", home.joints_deg, home.tolerance_deg)]
-                if home is not None and self.xbox.enable_p1:
-                    references.append(("p1", _P1_JOINTS_DEG, home.tolerance_deg))
-                start = self._work_start_route
-                if start is not None and self.xbox.enable_work_start:
-                    references.append(("work_start", start.joints_deg, start.tolerance_deg))
-                self.dataset.register(episode_id, frames, self._recording_timing.rows, references)
+            self.data_collector.init_data_buffer()
+        if self._recording_timing is not None:
+            self._recording_timing.reset()
+
+    def _finish_save(self, *, wait=False):
+        future = self._save_future
+        if future is None or not (wait or future.done()):
+            return
+        files = self._saving_files
+        episode_id = self.data_collector.traj_num
+        try:
+            future.result()
+            self.episode_result = f"Episode {episode_id + 1} saved."
+        except Exception as exc:
+            self.episode_result = f"Episode {episode_id + 1}: {exc}"
+            print(f"Episode {episode_id}: {exc}", flush=True)
+            if files.traj_num == episode_id or (self.dataset is not None and self.dataset.next_episode == episode_id):
+                # Keep the decision open; the existing collision check protects partial files.
+                self.data_collector.traj = files.traj
+                self.pending_episode = True
+                return
+        finally:
+            self._save_future = self._saving_files = None
+            self.saving_episode = False
+        self.data_collector.traj_num = files.traj_num
+        self._clear_episode()
 
     def key(self, char):
         if self.shutdown or (self.phase == "fault" and not (self.operational_team and self.pending_episode)):
@@ -1340,58 +1431,51 @@ class _GuardedScheduler(DataCollectionScheduler):
             return self.home()
         if not self.operational_team and char == "3":
             return self.exec_collection()
-        if self.pending_episode and self.phase in ("disarmed", "fault") and char in ("s", "e"):
-            episode_id = self.data_collector.traj_num
-            frames = self.data_collector.traj_len
-            if char == "s" and self.dataset is not None:
+        if (not self.pending_episode or self.phase in ("home", "arming") or self._stopping
+                or char not in ("s", "e")):
+            return False
+        collector = self.data_collector
+        episode_id = collector.traj_num
+        if char == "s":
+            frames = collector.traj_len
+            references = self._episode_references()
+            if self.operational_team:
+                files = _EpisodeFiles(collector)
                 try:
-                    self.dataset.check_save(episode_id)
-                    if not frames or len(self._recording_timing.rows) != frames:
-                        raise ValueError("Timing does not match the pending Episode")
-                except (OSError, ValueError) as exc:
-                    self.episode_result = f"Episode {episode_id}: {exc}"
-                    print(self.episode_result, flush=True)
+                    if self._writer is None:
+                        self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="act-save")
+                    self._save_future = self._writer.submit(self._save_episode, files, copy(self._recording_timing),
+                                                            self.dataset, frames, references)
+                except RuntimeError as exc:
+                    if self._writer is not None:
+                        self._writer.shutdown(cancel_futures=True)
+                        self._writer = None
+                    collector.traj = files.traj
+                    self.episode_result = f"Episode {episode_id + 1}: {exc}"
+                    print(f"Episode {episode_id}: {exc}", flush=True)
                     return False
-            self.saving_episode = char == "s"
-            self.pending_episode = False
-            resume_after_disposition = self._auto_arm_pending
-            self._auto_arm_pending = False
+                self._saving_files = files
+                self.saving_episode = True
+                self.pending_episode = False
+                return True
             try:
-                if char == "s":
-                    if self.operational_team:
-                        # Saving plots/HDF5 can take seconds. The arm is stopped; keep
-                        # reading Share/disconnect while this single writer finishes.
-                        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="act-save") as writer:
-                            saved = writer.submit(self._save_episode, episode_id, frames)
-                            while not saved.done():
-                                self._check_interrupt()
-                                self._poll_paused_input()
-                                sleep(self.robot_config.control_dt)
-                            saved.result()
-                    else:
-                        self._save_episode(episode_id, frames)
-                    self.episode_result = f"Episode {episode_id} saved."
-                else:
-                    self.episode_result = f"Episode {episode_id} discarded."
+                self.saving_episode = True
+                self._save_episode(collector, self._recording_timing, self.dataset, frames, references)
             except Exception as exc:
                 if self.dataset is None:
                     raise
-                self.episode_result = f"Episode {episode_id}: {exc}"
-                print(self.episode_result, flush=True)
+                self.episode_result = f"Episode {episode_id + 1}: {exc}"
+                print(f"Episode {episode_id}: {exc}", flush=True)
                 return False
             finally:
-                self.data_collector.init_data_buffer()
-                if self._recording_timing is not None:
-                    self._recording_timing.reset()
                 self.saving_episode = False
-            if char == "e":
-                print("Not saved", flush=True)
-            if self.operational_team and self.phase == "disarmed" and not self.shutdown:
-                self._poll_paused_input()
-                self._auto_arm_pending = (resume_after_disposition and self.phase == "disarmed"
-                                          and not self._manual_disarm)
-            return True
-        return False
+            self.episode_result = f"Episode {episode_id + 1} saved."
+        else:
+            self.episode_result = f"Episode {episode_id + 1} discarded."
+            print("Not saved", flush=True)
+        self.pending_episode = False
+        self._clear_episode()
+        return True
 
     def _signal(self, signum, frame):
         if not self.shutdown:
@@ -1406,40 +1490,42 @@ class _GuardedScheduler(DataCollectionScheduler):
                 self._signal(signum, None)
 
     def run(self, read_key, *, allow_save=True, read_gui_key=None, pending_signal=None):
-        """Read nonblocking operator keys while disarmed; ARM enters official wait for Menu."""
+        """Dispatch operator decisions on the same foreground thread as robot control."""
+        readers = (read_key,) if read_gui_key is None else (read_key, read_gui_key)
+
+        def read_decision(*, drain=False):
+            for reader in readers:
+                char = reader()
+                if drain:
+                    while char:
+                        char = reader()
+                elif allow_save or char != "s":
+                    self.key(char)
+
         self._pending_signal = pending_signal
         handlers = ({sig: signal.signal(sig, self._signal) for sig in (signal.SIGINT, signal.SIGTERM)}
                     if pending_signal is None else {})
         try:
-            self._auto_arm_pending = self.operational_team and not self._manual_disarm
-            home_fault = False
-            while not self.shutdown and (self.phase != "fault" or (home_fault and self.pending_episode)):
+            if self.phase == "disarmed" and not (self.pending_episode or self.saving_episode):
+                self._auto_arm_pending = self.operational_team and not self._manual_disarm
+            while not self.shutdown and (self.phase != "fault" or (self.operational_team and self.pending_episode)):
                 self._check_interrupt()
-                key = read_key()
-                if allow_save or key != "s":
-                    self.key(key)
-                if read_gui_key is not None:
-                    key = read_gui_key()
-                    if allow_save or key != "s":
-                        self.key(key)
-                if self.phase != "fault" and self.poll_operator() is OperatorRequest.HOME:
+                read_decision()
+                if self.phase == "disarmed" and self.poll_operator() is OperatorRequest.HOME:
                     # Discard decisions entered during the synchronous MoveJ.
-                    while read_key():
-                        pass
-                    if read_gui_key is not None:
-                        while read_gui_key():
-                            pass
+                    read_decision(drain=True)
                     if self.phase == "fault":
-                        home_fault = True
-                        print(f"Home fault: {self.error}. Episode pending save/discard.", flush=True)
+                        print(f"Home fault: {self.error}.", flush=True)
                 if self.phase == "armed":
-                    self.exec_collection()
+                    self.exec_collection(read_decision=read_decision)
                     while read_key():
                         pass  # Keys entered during TeleOp cannot trigger a later Home/save.
                     if self.stop_confirmed:
                         print("DISARM. Controller reported Idle with stopped motion and an empty queue.")
                     if self.pending_episode:
                         print("Press s to save or e to discard." if allow_save else "Press e to discard.")
+                if self.saving_episode:
+                    self._finish_save()
                 sleep(self.robot_config.control_dt)
             return self.phase != "fault"
         except KeyboardInterrupt as exc:
@@ -1451,6 +1537,7 @@ class _GuardedScheduler(DataCollectionScheduler):
             try:
                 if self._owned_motion is not None:
                     self._end_motion("Foreground exited before confirmed stop")
+                self._finish_save(wait=True)
             finally:
                 self._pending_signal = None
                 for sig, handler in handlers.items():
@@ -1465,10 +1552,15 @@ class _GuardedScheduler(DataCollectionScheduler):
                 self._team_parameters(restore=True)
         finally:
             try:
-                self.xbox.exit()
+                if self._writer is not None:
+                    self._writer.shutdown(wait=True)
+                    self._finish_save(wait=True)
             finally:
-                # Drop the official camera handlers after stopping arm commands.
-                self.camera = {}
-                gripper = self.robot[self.robot_ids[0]].gripper_client
-                if gripper is not None:
-                    gripper.close()
+                try:
+                    self.xbox.exit()
+                finally:
+                    # Drop the official camera handlers after stopping arm commands.
+                    self.camera = {}
+                    gripper = self.robot[self.robot_ids[0]].gripper_client
+                    if gripper is not None:
+                        gripper.close()

@@ -393,17 +393,10 @@ class XboxDevice(BaseDevice):
                 self._fail(exc)
         return self.take_operator_request()
 
-    def poll_interruption(self, *, allow_home=False):
-        """Consume paused inputs, with a fresh Home chord available at the Episode decision."""
-        previous = self.last_sample
+    def poll_interruption(self):
+        """Consume ordinary inputs during Home while retaining an explicit stop."""
         request = self.poll_operator(interrupt_only=True)
-        if request is OperatorRequest.DISARM:
-            return request
-        sample = self.last_sample
-        if (allow_home and self.last_error is None and previous is not None and sample.view and sample.y
-                and not sample.share and not (previous.view and previous.y)):
-            return OperatorRequest.HOME
-        return None
+        return request if request is OperatorRequest.DISARM else None
 
     @contextmanager
     def watch_home_stop(self):

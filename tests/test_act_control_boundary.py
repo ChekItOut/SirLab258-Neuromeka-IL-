@@ -397,6 +397,47 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.assertIn("StopTeleOp rejected", scheduler.error)
             self.assertEqual(self.rpc.sent, ["StopTeleOp"])
 
+    def test_team_arm_inactive_then_idle_retries_once_and_accepts_a_new_manual_arm(self):
+        def inactive_then_idle():
+            self.assertFalse(self.xbox.motion_permitted)
+            self.rpc.mode = common_msgs.OP_IDLE
+            return control_msgs.TeleOpState(mode=control_msgs.TELE_INACTIVE, method=control_msgs.TELE_JOINT_RELATIVE)
+
+        self.rpc.fail["GetTeleOpState"] = inactive_then_idle
+        with self.open_team_session(operational=True) as scheduler:
+            scheduler._auto_arm_pending = True
+            scheduler.poll_operator()
+            self.assertEqual(scheduler.phase, "disarmed", scheduler.error)
+            self.assertTrue(scheduler.stop_confirmed)
+            self.assertIsNone(scheduler.error)
+            self.assertFalse(self.xbox.motion_permitted)
+            self.assertFalse(scheduler._auto_arm_pending)
+            self.assertTrue(scheduler._manual_disarm)
+            self.assertEqual([call for call in self.rpc.sent if call != "SetTeleOpParams"],
+                             ["StopTeleOp", "StartTeleOp", "StopTeleOp", "StartTeleOp", "StopTeleOp"])
+
+            del self.rpc.fail["GetTeleOpState"]
+            scheduler.poll_operator()
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 2)
+            self.arm(scheduler)
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 3)
+            self.assertEqual(scheduler.phase, "armed", scheduler.error)
+            self.assertEqual(scheduler.episode_result, "")
+            self.assertNotIn("MoveTeleJ", self.rpc.sent)
+
+    def test_team_arm_inactive_with_wrong_method_then_idle_still_faults(self):
+        def wrong_method_then_idle():
+            self.rpc.mode = common_msgs.OP_IDLE
+            return control_msgs.TeleOpState(mode=control_msgs.TELE_INACTIVE, method=control_msgs.TELE_JOINT_ABSOLUTE)
+
+        self.rpc.fail["GetTeleOpState"] = wrong_method_then_idle
+        with self.open_team_session(operational=True) as scheduler:
+            self.assertFalse(scheduler._arm())
+            self.assertEqual(scheduler.phase, "fault")
+            self.assertEqual(scheduler.error, "Joint Relative mode unconfirmed")
+            self.assertFalse(self.xbox.motion_permitted)
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 1)
+
     def test_arm_idle_retry_is_bounded_and_fault_blocks_another_request(self):
         self.rpc.fail["StartTeleOp"] = lambda: common_msgs.Response(code=0)
         with self.open_session() as scheduler:
@@ -1299,7 +1340,7 @@ class TaskAbsoluteTests(unittest.TestCase):
                 self.assertEqual((limits.vel_ratio, limits.acc_ratio), sdk_ratios)
                 self.assertEqual(limits.home.joints_deg, collect._REVIEWED_HOME)
                 self.assertEqual((limits.home.vel_ratio, limits.home.acc_ratio, limits.home.tolerance_deg),
-                                 (35., 10., .5))
+                                 (40., 10., .5))
                 self.assertFalse(limits.enable_p1)
                 self.assertIsNone(limits.arm_start)
                 self.assertEqual(args.movej_work_start.joints_deg, collect._REVIEWED_WORK_START)
@@ -1991,7 +2032,7 @@ class TaskAbsoluteTests(unittest.TestCase):
 
     def test_operational_teleop_keeps_moving_outside_capture_and_saves_the_prior_ack(self):
         from scripts.act.collect import collection_config
-        from scripts.act.dataset import CAMERAS, TASK, validate
+        from scripts.act.dataset import CAMERAS, Dataset, TASK, create_dataset, validate
         from scripts.act.recording_timing import RecordingTiming
         from scripts.act.team_joint import TeamJointTeleop
 
@@ -2001,18 +2042,20 @@ class TaskAbsoluteTests(unittest.TestCase):
         home = self.task.Home(tuple(origin), 16., 5., .5, .1)
         self.limits = replace(self.limits, home=home, linear_mm_s=200., angular_deg_s=28.65,
                               vel_ratio=.8, acc_ratio=1.)
-        config = collection_config(self.tmp)
+        dataset = Dataset(self.tmp, create_dataset(self.tmp, "Basket"))
+        self.addCleanup(dataset.close)
+        config = collection_config(dataset.path)
         config.robot_config.control_dt = self.xbox.control_dt = 1/30
         cameras = {name: Mock(_thread_running=True, last_read=None, get_all=Mock(return_value={
             "rgb": np.zeros((480, 640, 3), np.uint8), "intrinsics": np.eye(3),
         })) for name in CAMERAS}
-        timing = RecordingTiming(self.tmp / "timing", cameras, control_dt_s=1/30)
-        timing.directory.mkdir()
+        timing = RecordingTiming(dataset.path / "timing", cameras, control_dt_s=1/30)
         lateral = (1., 0., 0., 0., 0., 0., 0.)
         with self.task.guarded_xbox_scheduler(
                 config, robot=self.robot, xbox=self.xbox, mark7=self.gripper, limits=self.limits,
                 lock_path=self.tmp / "test.lock", camera=cameras, joint_controller=model,
                 team_controller=TeamJointTeleop(), recording_timing=timing, operational_team=True) as session:
+            self.assertTrue(session.select_dataset(dataset))
             self.assertTrue(session._arm())
 
             def samples():
@@ -2040,7 +2083,16 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.assertEqual((session.phase, session.stop_confirmed), ("disarmed", True))
             self.assertNotIn("MoveJ", self.rpc.sent)
             self.source.read.side_effect = lambda: XboxSample(1., NEUTRAL)
+            raw = dataset.path / "data" / TASK / "0.h5"
+            raw.write_bytes(b"existing")
+            self.assertTrue(session.key("s"))
+            session._finish_save(wait=True)
+            self.assertTrue(session.pending_episode)
+            self.assertEqual(raw.read_bytes(), b"existing")
+            raw.unlink()  # Remove only the simulated collision in this temporary dataset.
             self.assertTrue(session.key("s"), session.error)
+            session._finish_save(wait=True)
+            self.assertEqual(session.episode_result, "Episode 1 saved.")
             self.assertTrue(session._auto_arm_pending)
             session.poll_operator()
             self.assertEqual(session.phase, "armed", session.error)
@@ -2058,7 +2110,7 @@ class TaskAbsoluteTests(unittest.TestCase):
         np.testing.assert_array_equal([req.jpos for req in moves], expected_moves)
         expected = np.array([model.pose(origin + req.jpos, reference_tcp=self.rpc.tcp)
                              for req in moves[-2:]], dtype=np.float32)
-        with h5py.File(self.tmp / "data" / TASK / "0.h5") as data:
+        with h5py.File(dataset.path / "data" / TASK / "0.h5") as data:
             np.testing.assert_array_equal(data["tele_abs_control_0"][:], expected)
             np.testing.assert_array_equal(data["gripper_command_0"][:, 0], [1., 0.])
         metadata = json.loads((timing.directory / "0.json").read_text())
@@ -2066,7 +2118,9 @@ class TaskAbsoluteTests(unittest.TestCase):
         self.assertIsNone(first["arm_sent_host_s"])
         self.assertEqual(first["action_source_ack_host_s"], metadata["initial_action_ack_host_s"])
         self.assertIsNotNone(second["arm_accepted_host_s"])
-        self.assertEqual(len(validate(self.tmp)), 1)
+        self.assertEqual(dataset.next_episode, 1)
+        self.assertEqual(dataset.manifest["episodes"][0]["episode"], 0)
+        self.assertEqual(len(validate(dataset.path)), 1)
 
     def test_home_after_recording_preserves_pending_frames_through_save(self):
         from scripts.act.recording_timing import RecordingTiming
@@ -2113,6 +2167,7 @@ class TaskAbsoluteTests(unittest.TestCase):
                 np.testing.assert_array_equal(session.data_collector.traj[key], data, err_msg=key)
 
             self.assertTrue(session.key("s"), session.error)
+            session._finish_save(wait=True)
             with h5py.File(Path(session.data_collector.DATA_DIR) / "0.h5") as data:
                 np.testing.assert_array_equal(data["tele_abs_control_0"][:],
                                               np.asarray(frames["tele_abs_control_0"], dtype=np.float32))
@@ -2144,42 +2199,148 @@ class TaskAbsoluteTests(unittest.TestCase):
             session.poll_operator()
             self.assertEqual(session.phase, "armed", session.error)
             self.assertFalse(self.xbox.recording_active)
+            self.assertTrue(self.episode(session, left, XboxSample(1., NEUTRAL, record=True)))
+            self.source.read.side_effect = lambda: self.sample
+            self.arm(session)
+            self.assertEqual(session.phase, "armed")
+            before_discard = self.rpc.sent
+            self.assertTrue(session.key("e"))
+            self.assertEqual(session.phase, "armed")
+            self.assertEqual(self.rpc.sent, before_discard)
             self.rpc.fail["MoveTeleJ"] = lambda: common_msgs.Response(code=39, msg="rejected")
             self.source.read.side_effect = [left]
             self.assertFalse(session.exec_collection())
             self.assertEqual(session.phase, "fault")
             self.assertTrue(session.stop_confirmed)
             self.assertFalse(session._auto_arm_pending)
-            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 2)
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 3)
             self.expect_unsaved(session)
 
-    def test_operational_share_during_save_cancels_auto_arm(self):
+    def test_pending_teleop_and_gui_save_keep_the_recorded_episode_and_current_arm(self):
+        from scripts.act.recording_timing import RecordingTiming
+
         origin = (-10.71, -20.91, -120.74, 120., -52.4, 9.43)
         self.limits = replace(self.limits, home=self.task.Home(origin, 16., 5., .5, .1))
         left = (1., 0., 0., 0., 0., 0., 0.)
-        with self.open_team_session(operational=True) as session:
+        right = (-1., 0., 0., 0., 0., 0., 0.)
+        self.camera.last_read = None
+        timing = RecordingTiming(self.tmp / "timing", {"wrist": self.camera}, control_dt_s=1/30)
+        timing.directory.mkdir()
+        with self.open_team_session(operational=True, recording_timing=timing) as session:
             self.assertTrue(session._arm())
             self.assertTrue(self.episode(session, XboxSample(1., left), XboxSample(1., NEUTRAL, record=True)))
-            stopped_calls = list(self.rpc.sent)
-            writing, polled = Event(), Event()
+            expected = copy.deepcopy(session.data_collector.traj)
+            expected_timing = copy.deepcopy(timing.rows)
+            captured_images = self.camera.get_all.call_count
+            self.source.read.side_effect = lambda: self.sample
+            self.arm(session)
+            self.assertEqual(session.phase, "armed", session.error)
+            self.assertTrue(session.pending_episode)
 
-            def save(_id, _frames):
+            writing, allow_write, written = Event(), Event(), Event()
+            write = session._save_episode
+            save_ticks = 0
+            requested_save = False
+
+            def slow_save(*args, **kwargs):
+                self.assertIsNot(current_thread(), main_thread())
                 writing.set()
-                self.assertTrue(polled.wait(timeout=1.0))
+                self.assertTrue(allow_write.wait(3), "Teleop stalled in the file writer")
+                result = write(*args, **kwargs)
+                written.set()
+                return result
 
             def operator():
-                share = writing.is_set() and not polled.is_set()
-                if share:
-                    polled.set()
-                return XboxSample(1., left, share=share, grasp=True, record=True)
+                nonlocal save_ticks
+                self.assertIs(current_thread(), main_thread())
+                self.assertLess(self.source.read.call_count, 90, "Recorder stopped dispatching Episode decisions")
+                if session.phase != "armed" or not session._collection_triggered:
+                    return XboxSample(1., NEUTRAL)
+                self.assertFalse(self.xbox.recording_active)
+                if session.saving_episode:
+                    save_ticks += 1
+                    if save_ticks >= 3:
+                        self.assertTrue(writing.is_set())
+                        self.assertEqual(self.gripper.last_written_command, 0)
+                        allow_write.set()
+                    return XboxSample(1., right, grasp=True, record=save_ticks >= 2)
+                if session.pending_episode:
+                    return XboxSample(1., left, open=True, record=True)
+                self.assertTrue(written.is_set())
+                return XboxSample(1., NEUTRAL, share=True)
+
+            def save_button():
+                nonlocal requested_save
+                if not requested_save and session.pending_episode and self.rpc.sent.count("MoveTeleJ") >= 2:
+                    self.assertEqual(self.gripper.last_written_command, 1)
+                    requested_save = True
+                    return "s"
+                return ""
+
+            deadline = self.task.monotonic() + 5
+
+            def quit_after_share():
+                self.assertLess(self.task.monotonic(), deadline, "Recorder stopped processing operator inputs")
+                if written.is_set() and session.phase == "disarmed":
+                    return signal.SIGTERM
+
+            xbox_reset = self.xbox.reset
+
+            def reset_on_controller():
+                self.assertIs(current_thread(), main_thread(), "The writer reset the live Xbox")
+                xbox_reset()
 
             self.source.read.side_effect = operator
+            with (patch.object(session, "_save_episode", side_effect=slow_save),
+                  patch.object(self.xbox, "reset", side_effect=reset_on_controller)):
+                self.assertTrue(session.run(lambda: "", read_gui_key=save_button, pending_signal=quit_after_share),
+                                session.error)
+            self.assertGreaterEqual(save_ticks, 3)
+            self.assertGreaterEqual(self.rpc.sent.count("MoveTeleJ"), 4)
+            self.assertEqual(self.camera.get_all.call_count, captured_images)
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 2)
+            self.assertEqual(self.rpc.sent.count("StopTeleOp"), 4)  # Two ARM preparations, Menu, final Share.
+            with h5py.File(Path(session.data_collector.DATA_DIR) / "0.h5") as saved:
+                for key in ("tele_abs_control_0", "q_0", "p_0", "images.rgb.wrist"):
+                    np.testing.assert_array_equal(saved[key][:], np.asarray(expected[key], dtype=saved[key].dtype))
+                np.testing.assert_array_equal(saved["gripper_command_0"][:, 0], expected["gripper_command_0"])
+            self.assertEqual(json.loads((timing.directory / "0.json").read_text())["frames"], expected_timing)
+
+    def test_manual_arm_and_disarm_while_writer_is_busy(self):
+        origin = (-10.71, -20.91, -120.74, 120., -52.4, 9.43)
+        self.limits = replace(self.limits, home=self.task.Home(origin, 16., 5., .5, .1))
+        left = XboxSample(1., (1., 0., 0., 0., 0., 0., 0.))
+        writing, allow_write = Event(), Event()
+
+        with self.open_team_session(operational=True) as session:
+            self.assertTrue(session._arm())
+            self.assertTrue(self.episode(session, left, XboxSample(1., NEUTRAL, record=True)))
+            self.source.read.side_effect = lambda: self.sample
+            write = session._save_episode
+
+            def save(*args, **kwargs):
+                writing.set()
+                self.assertTrue(allow_write.wait(3))
+                return write(*args, **kwargs)
+
             with patch.object(session, "_save_episode", side_effect=save):
                 self.assertTrue(session.key("s"))
-            self.assertEqual(self.rpc.sent, stopped_calls)
+                try:
+                    self.assertTrue(writing.wait(2))
+                    self.arm(session)
+                    self.assertEqual(session.phase, "armed", session.error)
+                    self.source.read.side_effect = [left, XboxSample(1., NEUTRAL, share=True)]
+                    session.exec_collection()
+                    self.assertEqual(session.phase, "disarmed", session.error)
+                    self.assertTrue(session.saving_episode)
+                finally:
+                    allow_write.set()
+                    session._finish_save(wait=True)
+            self.source.read.side_effect = lambda: XboxSample(1., NEUTRAL)
+            session.poll_operator()
             self.assertFalse(session._auto_arm_pending)
             self.assertEqual(session.phase, "disarmed")
-            self.transport.write.assert_not_called()
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 2)
 
     def test_share_stops_pending_home_and_discard_does_not_rearm(self):
         origin = (-10.71, -20.91, -120.74, 120., -52.4, 9.43)

@@ -357,7 +357,9 @@ class RecorderWindow:
 
         def press(action):
             nonlocal busy
-            if busy or action not in allowed or self.session.phase == "home" or self.session._stopping:
+            session = self.session
+            if (busy or action not in allowed or session.phase == "home" or session._stopping
+                    or session.saving_episode or (action == "record" and session.pending_episode)):
                 return
             busy = True
             for widget in actions.values():
@@ -538,7 +540,7 @@ class RecorderWindow:
                 waiting_for_ack = recording and session.xbox.team_controller is not None and frame_count == 0
                 pending, saving = session.pending_episode, session.saving_episode
                 stopping = (session._stopping or session._soft_stopping
-                            or session.phase == "armed" and not recording
+                            or session.phase == "armed" and not recording and not pending and not saving
                             and session.xbox.recording_finished and frame_count > 0)
                 armed = session.phase == "armed"
                 phase_text, phase_color = {
@@ -550,9 +552,9 @@ class RecorderWindow:
                 if self.pending_signal is not None:
                     state_text, color = "종료 중", secondary
                 elif saving:
-                    state_text, color = "저장 중", "#126b4c"
+                    state_text, color = ("저장 중 · 텔레오프 가능" if armed else "저장 중"), "#126b4c"
                 elif pending:
-                    state_text, color = "저장 대기", "#8a5614"
+                    state_text, color = ("저장 대기 · 텔레오프 가능" if armed else "저장 대기"), "#8a5614"
                 elif stopping:
                     state_text, color = "정지 중", "#8a5614"
                 elif waiting_for_ack:
@@ -566,7 +568,9 @@ class RecorderWindow:
                 update_label(state, text=state_text, foreground=color)
                 minutes, seconds = divmod(elapsed, 60)
                 update_label(clock, text=f"{int(minutes):02d}:{seconds:04.1f}")
-                update_label(metrics, text=f"Episode {active.next_episode}  ·  {frame_count:,} 프레임  ·  기록 {fps:.1f} FPS")
+                episode_id = (session.data_collector.traj_num if session.operational_team and (pending or saving)
+                              else active.next_episode)
+                update_label(metrics, text=f"Episode {episode_id + 1}  ·  {frame_count:,} 프레임  ·  기록 {fps:.1f} FPS")
                 xbox = session.xbox
                 speed_title = "입력 속도" if xbox.operational_team else f"속도 {xbox.speed_level}/{xbox.SPEED_LEVELS}"
                 update_label(speed, text=f"{speed_title} · "
