@@ -1062,6 +1062,8 @@ class _GuardedScheduler(DataCollectionScheduler):
                 self._collection_fn()  # Official loop in the foreground so exceptions propagate.
             self.pending_episode = (self.phase == "disarmed" and self.stop_confirmed and not self.shutdown
                                     and self.xbox.recording_finished and self.data_collector.traj_len > 0)
+            if self.operational_team and self.pending_episode:
+                self._auto_arm_pending = not self._manual_disarm
         except _OperatorDisarmed:
             if self.operational_team:
                 self._manual_disarm = True
@@ -1126,6 +1128,9 @@ class _GuardedScheduler(DataCollectionScheduler):
             return self._move_to_preset(request)
         if request is not OperatorRequest.HOME or self.xbox.recording_active:
             return False
+        if self.pending_episode:
+            # A requested return must reach Home before disposition can resume teleop.
+            self._auto_arm_pending = False
         try:
             with self.xbox.watch_home_stop():
                 if self.phase == "armed":
@@ -1157,7 +1162,8 @@ class _GuardedScheduler(DataCollectionScheduler):
             return False
         if work_start and self._work_start_route is None:
             return False
-        if (home is None or self.phase != "disarmed" or self.shutdown or self.pending_episode
+        if (home is None or self.phase != "disarmed" or self.shutdown
+                or (self.pending_episode and not (self.operational_team and request is OperatorRequest.HOME))
                 or self.saving_episode or self._collection_triggered):
             return False
         target = _P1_JOINTS_DEG if p1 else home.joints_deg
@@ -1266,8 +1272,7 @@ class _GuardedScheduler(DataCollectionScheduler):
 
     def poll_operator(self):
         if self.operational_team and (self.pending_episode or self.saving_episode):
-            self._poll_paused_input()
-            return
+            return self._poll_paused_input(allow_home=self.pending_episode and not self.saving_episode)
         if self._auto_arm_pending and self.phase == "disarmed":
             self._arm(automatic=True)
             return
@@ -1283,15 +1288,18 @@ class _GuardedScheduler(DataCollectionScheduler):
         elif request in (OperatorRequest.HOME, OperatorRequest.P1, OperatorRequest.WORK_START):
             self.home(request)
 
-    def _poll_paused_input(self):
+    def _poll_paused_input(self, *, allow_home=False):
         if self.phase == "fault":
             return
-        request = self.xbox.poll_interruption()
+        request = self.xbox.poll_interruption(allow_home=allow_home)
         if self.xbox.last_error is not None:
             self._end_motion(self.xbox.last_error)
         elif request is OperatorRequest.DISARM:
             self._manual_disarm = True
             self._auto_arm_pending = False
+        elif request is OperatorRequest.HOME:
+            self.home(request)
+            return request
 
     def select_dataset(self, dataset):
         if (self.phase != "disarmed" or self.pending_episode or self._collection_triggered
@@ -1326,13 +1334,13 @@ class _GuardedScheduler(DataCollectionScheduler):
                 self.dataset.register(episode_id, frames, self._recording_timing.rows, references)
 
     def key(self, char):
-        if self.shutdown or self.phase == "fault":
+        if self.shutdown or (self.phase == "fault" and not (self.operational_team and self.pending_episode)):
             return False
         if not self.operational_team and char in ("1", "2"):
             return self.home()
         if not self.operational_team and char == "3":
             return self.exec_collection()
-        if self.pending_episode and char in ("s", "e"):
+        if self.pending_episode and self.phase in ("disarmed", "fault") and char in ("s", "e"):
             episode_id = self.data_collector.traj_num
             frames = self.data_collector.traj_len
             if char == "s" and self.dataset is not None:
@@ -1346,6 +1354,8 @@ class _GuardedScheduler(DataCollectionScheduler):
                     return False
             self.saving_episode = char == "s"
             self.pending_episode = False
+            resume_after_disposition = self._auto_arm_pending
+            self._auto_arm_pending = False
             try:
                 if char == "s":
                     if self.operational_team:
@@ -1378,7 +1388,8 @@ class _GuardedScheduler(DataCollectionScheduler):
                 print("Not saved", flush=True)
             if self.operational_team and self.phase == "disarmed" and not self.shutdown:
                 self._poll_paused_input()
-                self._auto_arm_pending = self.phase == "disarmed" and not self._manual_disarm
+                self._auto_arm_pending = (resume_after_disposition and self.phase == "disarmed"
+                                          and not self._manual_disarm)
             return True
         return False
 
@@ -1401,7 +1412,8 @@ class _GuardedScheduler(DataCollectionScheduler):
                     if pending_signal is None else {})
         try:
             self._auto_arm_pending = self.operational_team and not self._manual_disarm
-            while not self.shutdown and self.phase != "fault":
+            home_fault = False
+            while not self.shutdown and (self.phase != "fault" or (home_fault and self.pending_episode)):
                 self._check_interrupt()
                 key = read_key()
                 if allow_save or key != "s":
@@ -1410,7 +1422,16 @@ class _GuardedScheduler(DataCollectionScheduler):
                     key = read_gui_key()
                     if allow_save or key != "s":
                         self.key(key)
-                self.poll_operator()
+                if self.phase != "fault" and self.poll_operator() is OperatorRequest.HOME:
+                    # Discard decisions entered during the synchronous MoveJ.
+                    while read_key():
+                        pass
+                    if read_gui_key is not None:
+                        while read_gui_key():
+                            pass
+                    if self.phase == "fault":
+                        home_fault = True
+                        print(f"Home fault: {self.error}. Episode pending save/discard.", flush=True)
                 if self.phase == "armed":
                     self.exec_collection()
                     while read_key():

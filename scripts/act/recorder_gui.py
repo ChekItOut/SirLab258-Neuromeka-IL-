@@ -357,7 +357,7 @@ class RecorderWindow:
 
         def press(action):
             nonlocal busy
-            if busy or action not in allowed:
+            if busy or action not in allowed or self.session.phase == "home" or self.session._stopping:
                 return
             busy = True
             for widget in actions.values():
@@ -586,11 +586,11 @@ class RecorderWindow:
                 change.state(["!disabled" if can_change else "disabled"])
                 if screen is picker and not can_change:
                     show(panel)
-                if (screen is panel and not session.shutdown and not saving and session.phase != "fault"
-                        and self.pending_signal is None):
+                if (screen is panel and not session.shutdown and not saving and not stopping
+                        and session.phase != "home" and self.pending_signal is None):
                     if pending:
                         allowed = {"save", "discard"}
-                    elif armed and session._collection_triggered and not stopping:
+                    elif armed and session._collection_triggered:
                         allowed = {"stop"} if recording else {"record"}
             if screen is picker:
                 if self.message and self.message != "Connecting devices…":

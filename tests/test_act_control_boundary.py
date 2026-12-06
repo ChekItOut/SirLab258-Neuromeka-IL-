@@ -1299,7 +1299,7 @@ class TaskAbsoluteTests(unittest.TestCase):
                 self.assertEqual((limits.vel_ratio, limits.acc_ratio), sdk_ratios)
                 self.assertEqual(limits.home.joints_deg, collect._REVIEWED_HOME)
                 self.assertEqual((limits.home.vel_ratio, limits.home.acc_ratio, limits.home.tolerance_deg),
-                                 (25., 5., .5))
+                                 (35., 10., .5))
                 self.assertFalse(limits.enable_p1)
                 self.assertIsNone(limits.arm_start)
                 self.assertEqual(args.movej_work_start.joints_deg, collect._REVIEWED_WORK_START)
@@ -2068,14 +2068,19 @@ class TaskAbsoluteTests(unittest.TestCase):
         self.assertIsNotNone(second["arm_accepted_host_s"])
         self.assertEqual(len(validate(self.tmp)), 1)
 
-    def test_home_chord_is_ignored_until_the_recorded_episode_is_saved(self):
+    def test_home_after_recording_preserves_pending_frames_through_save(self):
+        from scripts.act.recording_timing import RecordingTiming
+
         origin = (-10.71, -20.91, -120.74, 120., -52.4, 9.43)
-        self.limits = replace(self.limits, home=self.task.Home(origin, 25., 5., .5, .15))
+        self.limits = replace(self.limits, home=self.task.Home(origin, 35., 10., .5, .15))
         chord = XboxSample(1., NEUTRAL, view=True, y=True)
         y_held = XboxSample(1., NEUTRAL, y=True)
         neutral = XboxSample(1., NEUTRAL)
         left = XboxSample(1., (1., 0., 0., 0., 0., 0., 0.))
-        with self.open_team_session(operational=True) as session:
+        self.camera.last_read = None
+        timing = RecordingTiming(self.tmp / "timing", {"wrist": self.camera}, control_dt_s=1/30)
+        timing.directory.mkdir()
+        with self.open_team_session(operational=True, recording_timing=timing) as session:
             self.assertTrue(session._arm())
             # Try Home before the first joint ACK and again after the left stick created a row.
             self.assertTrue(self.episode(session, chord, y_held, left, chord, y_held,
@@ -2084,23 +2089,41 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.assertNotIn("MoveJ", self.rpc.sent)
             self.assertEqual(session.data_collector.traj_len, 3)
 
+            frames = copy.deepcopy(session.data_collector.traj)
+            pending_rows = timing.rows
+            recorded_rows = copy.deepcopy(pending_rows)
+            self.rpc.joints[0] += 3.
             self.source.read.side_effect = lambda: self.sample
             self.sample = chord
             session.poll_operator()
-            self.assertTrue(session.pending_episode)
-            self.assertTrue(session.key("s"), session.error)
-            session.poll_operator()  # The held chord cannot replay after saving.
+            move, = [req for name, req, _ in self.rpc.calls if name == "MoveJ"]
+            np.testing.assert_allclose(move.target.j_target, origin, rtol=0, atol=1e-5)
+            self.assertEqual((move.vel_ratio, move.acc_ratio), (35., 10.))
             self.assertEqual(session.phase, "disarmed")
-            self.assertNotIn("MoveJ", self.rpc.sent)
+            self.assertTrue(session.stop_confirmed)
+            self.assertTrue(session.pending_episode)
+            session.poll_operator()  # Holding the chord must not send another Home.
+            self.assertEqual(self.rpc.sent.count("MoveJ"), 1)
+            self.assertEqual(session.phase, "disarmed")
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 1)
+            self.assertIs(timing.rows, pending_rows)  # GUI decisions identify this Episode by its rows.
+            self.assertEqual(timing.rows, recorded_rows)
+            self.assertEqual(session.data_collector.traj_len, len(recorded_rows))
+            for key, data in frames.items():
+                np.testing.assert_array_equal(session.data_collector.traj[key], data, err_msg=key)
+
+            self.assertTrue(session.key("s"), session.error)
+            with h5py.File(Path(session.data_collector.DATA_DIR) / "0.h5") as data:
+                np.testing.assert_array_equal(data["tele_abs_control_0"][:],
+                                              np.asarray(frames["tele_abs_control_0"], dtype=np.float32))
+            self.assertEqual(json.loads((timing.directory / "0.json").read_text())["frames"], recorded_rows)
+            session.poll_operator()  # The held chord cannot replay after saving or satisfy neutral ARM.
+            self.assertEqual(session.phase, "disarmed")
+            self.assertEqual(self.rpc.sent.count("MoveJ"), 1)
             self.sample = neutral
             session.poll_operator()
             self.assertEqual(session.phase, "armed")
-            self.source.read.side_effect = [chord] + [neutral] * 8
-            self.assertFalse(session.exec_collection(), session.error)
-            self.assertTrue(session.stop_confirmed, session.error)
-            move, = [req for name, req, _ in self.rpc.calls if name == "MoveJ"]
-            np.testing.assert_allclose(move.target.j_target, origin, rtol=0, atol=1e-5)
-            self.assertEqual((move.vel_ratio, move.acc_ratio), (25., 5.))
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 2)
 
     def test_operational_discard_rearms_but_free_teleop_fault_latches(self):
         origin = (-10.71, -20.91, -120.74, 120., -52.4, 9.43)
@@ -2109,7 +2132,14 @@ class TaskAbsoluteTests(unittest.TestCase):
         with self.open_team_session(operational=True) as session:
             self.assertTrue(session._arm())
             self.assertTrue(self.episode(session, left, XboxSample(1., NEUTRAL, record=True)), session.error)
+            self.source.read.side_effect = lambda: XboxSample(1., NEUTRAL, view=True, y=True)
+            session.poll_operator()
+            self.assertEqual(self.rpc.sent.count("MoveJ"), 1)
+            self.assertTrue(session.pending_episode)
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 1)
             self.source.read.side_effect = lambda: XboxSample(1., NEUTRAL)
+            session.poll_operator()
+            self.assertEqual(session.phase, "disarmed")
             self.assertTrue(session.key("e"))
             session.poll_operator()
             self.assertEqual(session.phase, "armed", session.error)
@@ -2150,6 +2180,70 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.assertFalse(session._auto_arm_pending)
             self.assertEqual(session.phase, "disarmed")
             self.transport.write.assert_not_called()
+
+    def test_share_stops_pending_home_and_discard_does_not_rearm(self):
+        origin = (-10.71, -20.91, -120.74, 120., -52.4, 9.43)
+        self.limits = replace(self.limits, home=self.task.Home(origin, 35., 10., .5, .15))
+        left = XboxSample(1., (1., 0., 0., 0., 0., 0., 0.))
+
+        def interrupt_home():
+            self.sample = XboxSample(1., NEUTRAL, share=True)
+            return common_msgs.Response(code=0)
+
+        self.rpc.fail["MoveJ"] = interrupt_home
+        with self.open_team_session(operational=True) as session:
+            self.assertTrue(session._arm())
+            self.assertTrue(self.episode(session, left, XboxSample(1., NEUTRAL, record=True)))
+            self.source.read.side_effect = lambda: self.sample
+            self.sample = XboxSample(1., NEUTRAL, view=True, y=True)
+            session.poll_operator()
+            self.assertEqual(self.rpc.sent[-2:], ["MoveJ", "StopMotion"])
+            self.assertTrue(session.pending_episode)
+            self.assertTrue(session.stop_confirmed, session.error)
+            self.sample = XboxSample(1., NEUTRAL)
+            self.assertTrue(session.key("e"))
+            session.poll_operator()
+            self.assertEqual(session.phase, "disarmed")
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 1)
+
+    def test_pending_home_protective_stop_leaves_episode_available_until_saved(self):
+        origin = (-10.71, -20.91, -120.74, 120., -52.4, 9.43)
+        self.limits = replace(self.limits, home=self.task.Home(origin, 35., 10., .5, .15))
+        left = XboxSample(1., (1., 0., 0., 0., 0., 0., 0.))
+        queued_keys = []
+
+        def collision_during_home():
+            queued_keys.extend(["e", ""])  # A discard typed during MoveJ must be drained.
+            self.rpc.mode = common_msgs.OP_COLLISION
+            return common_msgs.Response(code=0)
+
+        self.rpc.fail["MoveJ"] = collision_during_home
+        with self.open_team_session(operational=True) as session:
+            self.assertTrue(session._arm())
+            self.assertTrue(self.episode(session, left, XboxSample(1., NEUTRAL, record=True)))
+            action = np.asarray(session.data_collector.traj["tele_abs_control_0"], dtype=np.float32)
+            self.source.read.side_effect = lambda: XboxSample(1., NEUTRAL, view=True, y=True)
+            fault_polls = 0
+
+            def operator_key():
+                nonlocal fault_polls
+                self.assertLess(self.source.read.call_count, 80, "Pending Home did not finish")
+                if queued_keys:
+                    return queued_keys.pop(0)
+                if session.phase == "fault":
+                    fault_polls += 1
+                    self.assertLessEqual(fault_polls, 2)
+                    self.assertTrue(session.pending_episode)
+                    return "s" if fault_polls == 2 else ""
+                return ""
+
+            self.assertFalse(session.run(operator_key, pending_signal=lambda: None), session.error)
+            self.assertEqual(fault_polls, 2)
+            self.assertEqual(self.rpc.sent[-2:], ["MoveJ", "StopMotion"])
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 1)
+            self.assertEqual(session.phase, "fault")
+            with h5py.File(Path(session.data_collector.DATA_DIR) / "0.h5") as data:
+                np.testing.assert_array_equal(data["tele_abs_control_0"][:], action)
 
     def test_team_relative_gripper_only_then_menu_stops_without_empty_episode(self):
         from tools.diagnostics.release_trace import ReleaseTrace
