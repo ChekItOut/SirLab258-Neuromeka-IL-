@@ -1,5 +1,7 @@
 # 설치 및 재구축
 
+아래 절차는 기존 Capstone Base용 `.venv`와 ROS Workspace를 구성합니다. 공식 ACT의 학습·평가는 `.venv_act`, 수집·로컬 정책 배포는 `.venv_deploy`를 사용합니다. 두 환경의 별도 설치 및 검증은 [ACT 문서](act.md#step-08-배포-환경)를 참조하세요.
+
 Ubuntu 24.04의 시스템 Python 3.12와 ROS 2 Jazzy가 필요합니다. ROS apt 저장소가 준비된 PC에서 운영자가 시스템 의존성을 설치합니다. [ROS 2 Jazzy 설치](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html)
 
 ```bash

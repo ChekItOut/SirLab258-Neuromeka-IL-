@@ -1,0 +1,449 @@
+--- a/scripts/act/task_absolute.py
++++ b/scripts/act/task_absolute.py
+@@ -20,6 +20,7 @@
+ from helper.config_utils import EXTRA_CONFIG
+ from neuromeka import StopCategory, common_msgs, control_msgs
+ 
++from .ik_precheck import IKTrial, LocalIK
+ from .integration import create_xbox_scheduler
+ from .tracking_stall import TrackingStallDetector
+ from .xbox import OperatorRequest, TrackingLimit, rpy_matrix
+@@ -80,6 +81,7 @@
+     enforce_tcp_bounds: bool = True
+     tracking_limit: TrackingLimit | None = None
+     detect_tracking_stall: bool = False
++    ik_precheck: IKTrial | None = None
+ 
+     def __post_init__(self):
+         if type(self.detect_tracking_stall) is not bool:
+@@ -113,11 +115,13 @@
+     if spec.get("wired_usb_confirmed") is not True or options.get("approved") is not True:
+         raise ValueError("Explicit operator approval and a wired USB Xbox are required")
+     home = options.pop("home", None)
++    ik = options.pop("ik_precheck", None)
+     tracking = options.pop("tracking_limit", None)
+     options.setdefault("enable_p1", options.pop("enable_candidate_a", False))
+     options.setdefault("tcp_min_mm", None)
+     options.setdefault("tcp_max_mm", None)
+-    return spec, TaskLimits(**options, home=Home(**home) if home else None,
++    return spec, TaskLimits(**options, ik_precheck=IKTrial(**ik) if ik is not None else None,
++                            home=Home(**home) if home else None,
+                             tracking_limit=TrackingLimit(**tracking) if tracking is not None else None)
+ 
+ 
+@@ -201,6 +205,8 @@
+         self._release_trace = release_trace
+         self._stall_detector = None
+         self._stall_evidence = None
++        self._ik = None
++        self._ik_details = self._checked_target = None
+         self._recording_timing = recording_timing
+         self.dataset = None
+         self.episode_result = ""
+@@ -228,6 +234,9 @@
+         xbox.set_motion_permitted(False)
+         try:
+             super().__init__(robot=robot, **kwargs)
++            if limits.ik_precheck is not None:
++                self._original_post_process = self.task_config.extra_config.control_post_process_fn
++                self.task_config.extra_config.control_post_process_fn = self._precheck_action
+             self._control = self.robot_config.robot_params[self.robot_ids[0]]["control"]
+             self._official_gripper = self.robot_cluster.move_gripper
+             self.robot_cluster.move_gripper = self._move_gripper
+@@ -237,10 +246,10 @@
+             raise
+ 
+     def get_robot_data(self):
+-        if self._release_trace is not None or self._stall_detector is not None:
++        if self._release_trace is not None or self._stall_detector is not None or self._ik is not None:
+             self._state_request_at = monotonic()
+         state = _ack(self._sdk.get_robot_data(), "GetControlData", read=True)
+-        if self._release_trace is not None or self._stall_detector is not None:
++        if self._release_trace is not None or self._stall_detector is not None or self._ik is not None:
+             self._state_reply_at = monotonic()
+         if self._recording_timing is not None:
+             self._recording_timing.observe_robot()
+@@ -435,6 +444,20 @@
+ 
+         try:
+             self.limits.pose(self._require_idle()["p"])
++            if self.limits.ik_precheck is not None:
++                # Use the active calibration and axis limits, once per operator ARM while Idle.
++                if not self._connection_flag_optional and not self._is_approved_ga12():
++                    raise ValueError("IK trial requires the recorded Indy7 GA12 controller model")
++                config = self._sdk.config
++                self._sdk.config = _DeadlineStub(config, self.limits.rpc_s)
++                try:
++                    mdh = self._sdk.get_kinematics_params()["mdh"]
++                    safety = self._sdk.get_safety_limits()
++                finally:
++                    self._sdk.config = config
++                self._ik = LocalIK(mdh, safety, self.limits.ik_precheck)
++                self._teleop_event("ik_model", mdh=mdh, lower_deg=safety["joint_lower_limits"],
++                                   upper_deg=safety["joint_upper_limits"])
+             self._require_ready_drives(check_controller=True)
+             if not self.xbox.check_neutral() or self.xbox.take_operator_request() is not None:
+                 return False
+@@ -494,6 +517,41 @@
+                      (monotonic() - self._arm_request_at) * 1000, status.get("code"), status.get("msg"))
+         _ack(reply, "StartTeleOp")
+ 
++    def _precheck_action(self, control):
++        # The official Collector places this result in both its buffer and MoveTeleL.
++        # Only an ACK can advance the Xbox anchor; every failed episode is discarded.
++        self._ik_details = self._checked_target = None
++        raw = None
++        state = self._frame_state
++        start = monotonic()
++        try:
++            raw = self.limits.pose(self._original_post_process(control))
++            if self._stall_evidence is not None:
++                return raw.tolist()  # The send boundary records the pending stall and stops.
++            if state is None or self._ik is None:
++                raise RuntimeError("Missing IK trial observation or model")
++            if (any(np.any(_vector(state[k], 6) != 0) for k in ("ref_frame", "tool_frame"))
++                    or state["locked_joint"] != 0 or state["tool_link"] != 0):
++                raise ValueError("Unsupported IK trial frame, link or locked joint")
++            base = state["p"] if self._last_target is None else self._last_target
++            target, details = self._ik.adjust(state["q"], state["p"], base, raw, self.robot_config.control_dt)
++            self._checked_target = self.limits.pose(target)
++            self._ik_details = details
++            return target.tolist()
++        except Exception as exc:
++            observation = {}
++            if state is not None:
++                for key in ("p", "q"):
++                    try:
++                        observation[key] = _vector(state.get(key), 6).tolist()
++                    except (TypeError, ValueError):
++                        observation[key] = None
++            self._teleop_event("ik_precheck_fault", observation=observation,
++                               requested_tcp_mm_deg=None if raw is None else raw.tolist(),
++                               previous_ack=None if self._last_target is None else self._last_target.tolist(),
++                               compute_ms=(monotonic()-start)*1000, reason=str(exc))
++            raise
++
+     def movetelel_abs(self, tpos, vel_ratio, acc_ratio):
+         if (self.phase != "armed" or not self._collection_triggered or self.shutdown
+                 or not self.xbox.motion_permitted or not (self.xbox.recording_active or self._soft_stopping)):
+@@ -519,7 +577,7 @@
+                 raise RuntimeError("Task Absolute mode was not confirmed for this frame")
+             previous = self._last_target
+             if previous is None:
+-                previous = self.limits.pose(self.get_robot_data()["p"])
++                previous = self.limits.pose(state["p"] if self._ik is not None else self.get_robot_data()["p"])
+             linear = np.linalg.norm(target[:3] - previous[:3])
+             relative = rpy_matrix(np.deg2rad(previous[3:])).T @ rpy_matrix(np.deg2rad(target[3:]))
+             skew = (relative[2, 1] - relative[1, 2], relative[0, 2] - relative[2, 0],
+@@ -542,6 +600,13 @@
+             self._teleop_event("tracking_stall", readback=trace_state, soft_stop=self._soft_stopping,
+                                withheld_target_mm_deg=target.tolist(), **self._stall_evidence)
+             raise RuntimeError("Task Absolute tracking stall after acknowledged MoveTeleL commands")
++        if self.limits.ik_precheck is not None and not self._soft_stopping:
++            age = monotonic() - self._state_request_at
++            if (not np.array_equal(target, self._checked_target)
++                    or not 0 <= age <= dt):
++                self._teleop_event("ik_precheck_fault", reason="stale observation or unchecked target",
++                                   observation_age_ms=age*1000, adjustment=self._ik_details)
++                raise RuntimeError("Stale IK observation or unchecked Task Absolute target")
+         self._sent_at = monotonic()
+         # Always send the validated, immutable official settings, including during Soft Stop.
+         reply = None
+@@ -552,11 +617,16 @@
+             if not self._soft_stopping and (self._release_trace is not None or self._stall_detector is not None):
+                 received_at = monotonic() if reply is not None else None
+             if self._release_trace is not None and not self._soft_stopping:
+-                self._release_trace.record_send(self._sent_at, received_at, target, reply, teleop=trace_state)
++                self._release_trace.record_send(self._sent_at, received_at, target, reply, teleop=trace_state,
++                                                ik=self._ik_details)
+         _ack(reply, "MoveTeleL")
+         if self._stall_detector is not None and not self._soft_stopping:
+             self._stall_detector.acknowledge(target, active=self.xbox.motion_input_active,
+                                              sent_at=self._sent_at, ack_at=received_at)
++        if self._ik_details is not None and not self._soft_stopping:
++            if self._ik_details["fraction"] < 1.:
++                self.xbox.accept_limited_target(target, self._ik_details["requested_tcp_mm_deg"])
++            self._checked_target = self._ik_details = None
+         self._last_target = target.copy()
+         if self._recording_timing is not None and not self._soft_stopping:
+             self._recording_timing.arm_action(self._sent_at)
+--- a/scripts/act/xbox.py
++++ b/scripts/act/xbox.py
+@@ -10,6 +10,8 @@
+ 
+ from data_collector.device.base import BaseDevice
+ from helper.math_utils import TaskControlTransformation
++
++from .ik_precheck import rpy_matrix
+ 
+ 
+ @dataclass(frozen=True)
+@@ -116,18 +118,6 @@
+ 
+ def _cap(vector, limit=1.0):
+     return vector / max(1.0, float(np.linalg.norm(vector)) / limit)
+-
+-
+-def rpy_matrix(rpy):
+-    """The official Rz @ Ry @ Rx convention, evaluated in float64."""
+-    roll, pitch, yaw = np.asarray(rpy, dtype=np.float64)
+-    sr, sp, sy = np.sin((roll, pitch, yaw))
+-    cr, cp, cy = np.cos((roll, pitch, yaw))
+-    return np.array([
+-        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+-        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+-        [-sp, cp * sr, cp * cr],
+-    ])
+ 
+ 
+ def _bounded_rpy_step(step, current_pitch, budget):
+@@ -375,6 +365,32 @@
+     def _invalid():
+         return {"control": None, "button": False, "trigger": None, "valid": False}
+ 
++    def accept_limited_target(self, target, requested):
++        """Remove the discarded device displacement after a limited target is acknowledged."""
++        frame = self.transform.R_RV
++        self._offset[:3] = (frame.T @ (target[:3] - self.transform.init_robot_end.pos)
++                            + self.transform.init_device.pos) / 1000
++        self.transform.current_device.pos = self._offset[:3] * 1000
++        rotation = rpy_matrix(np.deg2rad(target[3:]))
++        if not np.allclose(rotation, rpy_matrix(np.deg2rad(requested[3:])), atol=1e-12, rtol=0):
++            device = (frame.T @ rotation @ self.transform.init_robot_end.rot.T
++                      @ frame @ self.transform.init_device.rot)
++            reference = self._offset[3:]
++            horizontal = np.hypot(device[0, 0], device[1, 0])
++            pitch = np.arctan2(-device[2, 0], horizontal)
++            if horizontal < 1e-10:
++                yaw = reference[2]
++                without_yaw = rpy_matrix([0., 0., -yaw]) @ device
++                roll = np.arctan2(-without_yaw[1, 2], without_yaw[1, 1])
++            else:
++                roll = np.arctan2(device[2, 1], device[2, 2])
++                yaw = np.arctan2(device[1, 0], device[0, 0])
++            # Preserve the local device Euler chart across wraps and odd pitch quadrants.
++            choices = np.array([[roll, pitch, yaw], [roll + np.pi, np.pi - pitch, yaw + np.pi]])
++            offsets = (choices - reference + np.pi) % (2 * np.pi) - np.pi
++            reference += offsets[np.argmin(np.linalg.norm(offsets, axis=1))]
++            self.transform.current_device.rot = rpy_matrix(reference)
++
+     def _limit_tracking(self, pose, translation_step, rotation_step):
+         limits = self.tracking_limit
+         transform = self.transform
+--- a/scripts/act/collect.py
++++ b/scripts/act/collect.py
+@@ -171,14 +171,15 @@
+     config = collection_config(run)
+     with ExitStack() as devices:
+         trace = None
+-        if args.release_trace is not None or limits.detect_tracking_stall:
++        if args.release_trace is not None or limits.detect_tracking_stall or limits.ik_precheck is not None:
+             from tools.diagnostics.release_trace import ReleaseTrace, trial_trace_path
+ 
+-            trace_path = args.release_trace or trial_trace_path()
++            trace_path = args.release_trace or trial_trace_path(ik_precheck=limits.ik_precheck is not None)
+             trace = ReleaseTrace(profile={
+                 "path": str(args.limits.resolve()), "control_dt_s": config.robot_config.control_dt,
+                 "task_absolute": {"vel_ratio": limits.vel_ratio, "acc_ratio": limits.acc_ratio},
+                 "tracking_limit": spec["limits"].get("tracking_limit"),
++                "ik_precheck": spec["limits"].get("ik_precheck"),
+                 "detect_tracking_stall": limits.detect_tracking_stall,
+                 "movej": (None if limits.home is None else
+                           {"vel_ratio": limits.home.vel_ratio, "acc_ratio": limits.home.acc_ratio}),
+--- a/tools/diagnostics/task_absolute_check.py
++++ b/tools/diagnostics/task_absolute_check.py
+@@ -110,13 +110,14 @@
+     if not sys.stdin.isatty():
+         raise ValueError("STEP 09-B motion check requires an operator terminal")
+     trace = None
+-    if trace_path is not None or limits.detect_tracking_stall:
++    if trace_path is not None or limits.detect_tracking_stall or limits.ik_precheck is not None:
+         from tools.diagnostics.release_trace import ReleaseTrace, trial_trace_path
+ 
+-        trace_path = trace_path or trial_trace_path()
++        trace_path = trace_path or trial_trace_path(ik_precheck=limits.ik_precheck is not None)
+         if trace_path.exists() or trace_path.is_symlink() or not trace_path.parent.is_dir():
+             raise ValueError("Choose a new release trace file in an existing directory")
+         trace = ReleaseTrace(profile={"path": str(config_path.resolve()), "control_dt_s": config.robot_config.control_dt,
++                                      "ik_precheck": spec["limits"].get("ik_precheck"),
+                                       "detect_tracking_stall": limits.detect_tracking_stall})
+     print("DISARM on entry. Camera and Mark7 are absent. Episodes can only be discarded.", flush=True)
+     source = EvdevXbox.connect(path, share_code=share_code)
+--- a/tools/diagnostics/release_trace.py
++++ b/tools/diagnostics/release_trace.py
+@@ -20,10 +20,11 @@
+ MOTION_STEP_DEG = 0.02
+ 
+ 
+-def trial_trace_path():
++def trial_trace_path(*, ik_precheck=False):
+     work = Path(__file__).resolve().parents[2] / "tmp/act"
+     work.mkdir(parents=True, exist_ok=True)
+-    return Path(mkdtemp(prefix="tracking-stall.", dir=work)) / "trace.json"
++    prefix = "j4-precheck." if ik_precheck else "tracking-stall."
++    return Path(mkdtemp(prefix=prefix, dir=work)) / "trace.json"
+ 
+ 
+ def host_clock_anchor():
+@@ -87,12 +88,12 @@
+         self._last_sample = sample
+         self._input = sample, translation, rotation
+ 
+-    def record_send(self, sent_at, received_at, target, reply, *, teleop=None):
++    def record_send(self, sent_at, received_at, target, reply, *, teleop=None, ik=None):
+         self._frame_count += 1
+         if received_at is not None and str(reply.get("response", reply).get("code")) == "0":
+             self._acked_count += 1
+         self._frames.append((self._episode, self._frame_count, self._observation, self._input,
+-                             sent_at, received_at, target, reply, teleop))
++                             sent_at, received_at, target, reply, teleop, ik))
+ 
+     def observe_motion(self, at, phase, status):
+         self._motion.append({"observed_at_s": at, "phase": phase, **{
+@@ -168,7 +169,7 @@
+         for _, episode_frames in groupby(self._frames, key=lambda frame: frame[0]):
+             previous = accepted = None
+             last_change_at = fixed_at = last_reply_at = None
+-            for episode, number, observation, inputs, sent_at, received_at, target, reply, teleop in episode_frames:
++            for episode, number, observation, inputs, sent_at, received_at, target, reply, teleop, ik in episode_frames:
+                 started_at, requested_at, observed_at, pose, joints, op_state = observation
+                 sample, translation, rotation = inputs
+                 status = {} if reply is None else reply.get("response", reply)
+@@ -214,6 +215,8 @@
+                     "position_error_mm": error_mm, "rotation_error_deg": error_deg,
+                     "measured_step_mm": step_mm, "measured_step_deg": step_deg,
+                 }
++                if ik is not None:
++                    row["ik_precheck"] = ik
+                 frames.append(row)
+                 previous = row
+                 if received_at is not None:
+--- a/tests/test_act_control_boundary.py
++++ b/tests/test_act_control_boundary.py
+@@ -538,6 +538,99 @@
+             self.assertTrue(scheduler.key("s"))
+             with h5py.File(next(self.tmp.rglob("*.h5")), "r") as raw:
+                 np.testing.assert_array_equal(raw["tele_abs_control_0"][:], goals[:frame_count])
++
++    def enable_ik_trial(self):
++        from tests.test_act_ik_precheck import LIMITS, MODEL
++        from neuromeka.proto import config_msgs
++        from scripts.act.ik_precheck import IKTrial, LocalIK, _pose_values
++
++        trial = IKTrial(150., 163., 20.)
++        self.limits = replace(self.limits, ik_precheck=trial, enforce_tcp_bounds=False,
++                              tracking_limit=self.task.TrackingLimit(15., 35., 3., 10.), detect_tracking_stall=True)
++        self.rpc.sdk.config = SimpleNamespace(
++            GetSafetyLimits=Mock(return_value=config_msgs.SafetyLimits(**LIMITS)),
++            GetKinematicsParams=Mock(return_value=config_msgs.KinematicsParams(mdh=MODEL)))
++        self.rpc.joints = [-10.71, -20.91, -120.74, 162.8, -52.40, 9.43]
++        p, r, _ = LocalIK(MODEL, LIMITS, trial)._fk(np.deg2rad(self.rpc.joints))
++        self.rpc.tcp = _pose_values(p, r).tolist()
++        self.rpc.fail["GetControlData"] = lambda: rtde_msgs.ControlData(
++            op_state=self.rpc.mode, is_robot_connected=True, q=self.rpc.joints,
++            p=self.rpc.tcp, pdot=[0.]*6, qdot=[0.]*6, ref_frame=[0.]*6, tool_frame=[0.]*6)
++
++    def test_ik_trial_ack_hdf5_rebase_and_trace(self):
++        from tools.diagnostics.release_trace import ReleaseTrace
++
++        self.enable_ik_trial()
++        trace = ReleaseTrace()
++        self.xbox.input_observer = trace.observe_input
++        with self.task.guarded_xbox_scheduler(
++                self.config, robot=self.robot, xbox=self.xbox, mark7=self.gripper, limits=self.limits,
++                lock_path=self.tmp / "test.lock", camera={"wrist": self.camera}, release_trace=trace) as session:
++            self.arm(session)
++            outward = XboxSample(1., (-1, 0, 0, 0, 0, 0, 0))
++            inward = XboxSample(1., (1, 0, 0, 0, 0, 0, 0))
++            self.assertTrue(self.episode(session, outward, outward, XboxSample(1., NEUTRAL), inward,
++                                        XboxSample(1., NEUTRAL, record=True)), session.error)
++            self.assertTrue(session.key("s"))
++        trace.save(self.tmp / "trace.json")
++        frames = json.loads((self.tmp / "trace.json").read_text())["frames"]
++        indices = [i for i, (name, _, _) in enumerate(self.rpc.calls) if name == "MoveTeleL"]
++        wanted = np.array([self.rpc.calls[i][1].tpos for i in indices[:len(frames)]], dtype=np.float32)
++        with h5py.File(next(self.tmp.rglob("*.h5")), "r") as data:
++            np.testing.assert_array_equal(data["tele_abs_control_0"][:], wanted)
++        self.assertLess(frames[1]["ik_precheck"]["fraction"], 1)
++        np.testing.assert_allclose(wanted[2], wanted[3], atol=1e-5)
++        self.assertEqual(frames[4]["ik_precheck"]["fraction"], 1)
++        self.assertLess(wanted[4, 1], wanted[3, 1])
++        for a, b in zip(indices[:len(frames)-1], indices[1:len(frames)]):
++            self.assertEqual([n for n, _, _ in self.rpc.calls[a+1:b]], ["GetControlData", "GetTeleOpState"])
++        self.rpc.sdk.config.GetSafetyLimits.assert_called_once()
++        self.rpc.sdk.config.GetKinematicsParams.assert_called_once()
++
++    def test_ik_trial_deadline_stops_and_discards(self):
++        self.enable_ik_trial()
++        with self.open_session() as session:
++            self.arm(session)
++            with patch.object(session._ik, "adjust", side_effect=TimeoutError("IK deadline")):
++                self.assertFalse(self.episode(session))
++            self.assertNotIn("MoveTeleL", self.rpc.sent)
++            self.assertTrue(session.stop_confirmed)
++            self.assertEqual(session.phase, "fault")
++            self.expect_unsaved(session)
++
++    def test_ik_trial_stale_frame_never_sent(self):
++        self.enable_ik_trial()
++        with self.open_session() as session:
++            self.arm(session)
++            solve = session._ik.adjust
++
++            def age_observation(*args):
++                result = solve(*args)
++                session._state_request_at -= .06
++                return result
++
++            with patch.object(session._ik, "adjust", side_effect=age_observation):
++                self.assertFalse(self.episode(session))
++            self.assertEqual(session.phase, "fault")
++            self.assertIn("Stale IK", session.error)
++            self.assertNotIn("MoveTeleL", self.rpc.sent)
++            self.expect_unsaved(session)
++
++    def test_ik_trial_rejected_send_does_not_commit(self):
++        self.enable_ik_trial()
++        with self.open_session() as session:
++            self.arm(session)
++            self.rpc.fail["MoveTeleL"] = Mock(side_effect=[common_msgs.Response(code=0),
++                                                            common_msgs.Response(code=1)])
++            with patch.object(self.xbox, "accept_limited_target") as commit:
++                self.assertFalse(self.episode(session, XboxSample(1., (-1, 0, 0, 0, 0, 0, 0))))
++                commit.assert_not_called()
++            moves = [list(request.tpos) for name, request, _ in self.rpc.calls if name == "MoveTeleL"]
++            self.assertEqual(len(moves), 2)
++            np.testing.assert_array_equal(session._last_target.astype(np.float32), np.array(moves[0], dtype=np.float32))
++            self.assertGreater(moves[1][1], moves[0][1])
++            self.assertEqual(session.phase, "fault")
++            self.expect_unsaved(session)
+ 
+     def test_disarm_drops_episode_without_resending(self):
+         with self.open_session() as scheduler:
+--- a/tests/test_act_hardware_interfaces.py
++++ b/tests/test_act_hardware_interfaces.py
+@@ -133,6 +133,24 @@
+         self.assertEqual(self.poll(forward, pose=measured)["control"][0], goals[-1])
+         self.assertEqual(self.poll(pose=measured)["control"][0], goals[-1])
+         self.assertAlmostEqual(self.poll(reverse, pose=measured)["control"][0], goals[-1] - 10.)
++
++    def test_ik_ack_reanchors_compound_rotation_in_the_existing_device_chart(self):
++        from scripts.act.xbox import rpy_matrix
++
++        self.xbox.transform.init_robot_end.rot = rpy_matrix([.3, -.2, .4])
++        self.xbox._offset[:] = [.4, -.3, .2, 2.4, 1.7, -3.7]
++        self.xbox.transform.current_device.rot = rpy_matrix(self.xbox._offset[3:])
++        requested = self.xbox.transform.apply()
++        accepted_offset = self.xbox._offset[3:] - [.01, .006, -.005]
++        self.xbox.transform.current_device.rot = rpy_matrix(accepted_offset)
++        target = np.array(self.xbox.transform.apply())
++        target[:3] = [150., 12., -8.]
++        self.xbox.accept_limited_target(target, requested)
++        np.testing.assert_allclose(self.xbox._offset[3:], accepted_offset, atol=1e-7)
++        neutral = self.xbox.transform.apply()
++        np.testing.assert_allclose(neutral[:3], target[:3])
++        np.testing.assert_allclose(rpy_matrix(np.deg2rad(neutral[3:])),
++                                   rpy_matrix(np.deg2rad(target[3:])), atol=1e-8)
+ 
+     def test_tracking_limit_transitions_smoothly_with_error(self):
+         self.xbox.max_pos_speed = 0.2

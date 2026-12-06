@@ -2,3 +2,6 @@
 	path = ros2_ws/src/external/indy-ros2
 	url = https://github.com/neuromeka-robotics/indy-ros2.git
 	branch = jazzy-indyDCP3
+[submodule "external/neuromeka-il"]
+	path = external/neuromeka-il
+	url = https://github.com/neuromeka-robotics/neuromeka-il.git

@@ -2,6 +2,9 @@
 # Python
 # ------------------------------------------------------------
 .venv/
+/.venv_act/
+/.venv_deploy
+/.act_deploy/
 __pycache__/
 *.py[cod]
 .pytest_cache/

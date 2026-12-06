@@ -1,0 +1,1007 @@
+"""Foreground ownership and stop boundary for the official Xbox Collector."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from fcntl import LOCK_EX, LOCK_NB, flock
+from functools import partial
+from importlib.metadata import version
+import json
+import logging
+from numbers import Real
+from pathlib import Path
+import signal
+from time import monotonic, sleep
+from types import MappingProxyType
+
+import grpc
+import numpy as np
+from data_collector.collector import DataCollectionScheduler
+from helper.extra_utils import ROBOT_STATE
+from helper.config_utils import EXTRA_CONFIG
+from neuromeka import StopCategory, common_msgs, control_msgs
+
+from .integration import create_xbox_scheduler
+from .tracking_stall import TrackingStallDetector
+from .xbox import OperatorRequest, TrackingLimit, rpy_matrix
+
+
+_LOG = logging.getLogger(__name__)
+_ARM_READBACK_S = 0.2  # Official Controller.set_teleop() waits this long after StartTeleOp.
+_ENTRY_READBACK_S = 0.2
+_GA12_CONTROL_VERSIONS = ("3.3.2-GA12", "3.3.2-GA12 [2026.09.15]")
+_P1_JOINTS_DEG = (-44.0722, 21.528700000000004, -137.1074, 114.03868843814436, -49.61294711838193, 55.97122738243202)
+_MOVEJ_NAMES = {OperatorRequest.P1: "P1", OperatorRequest.WORK_START: "Work start"}
+
+
+class _OperatorDisarmed(Exception):
+    """Exit the official loop after an explicit DISARM."""
+
+
+class _WorkStartRouteLocked(Exception):
+    """An operator-requested MoveJ has no field-approved route from the measured pose."""
+
+
+def _vector(value, size):
+    array = np.asarray(value, dtype=float)
+    if array.shape != (size,) or not np.isfinite(array).all():
+        raise ValueError(f"Expected {size} finite values")
+    return array
+
+
+@dataclass(frozen=True)
+class Home:
+    joints_deg: tuple
+    vel_ratio: float
+    acc_ratio: float
+    tolerance_deg: float
+    settle_s: float
+
+    def __post_init__(self):
+        object.__setattr__(self, "joints_deg", tuple(_vector(self.joints_deg, 6)))
+        _positive(self.vel_ratio, self.acc_ratio, self.tolerance_deg, self.settle_s)
+        if self.vel_ratio > 100 or self.acc_ratio > 1000:
+            raise ValueError("Home ratios exceed the official Collector range")
+
+
+def _positive(*values):
+    if not all(isinstance(value, Real) and not isinstance(value, bool)
+               and np.isfinite(value) and value > 0 for value in values):
+        raise ValueError("Limits and deadlines must be finite and positive")
+
+
+@dataclass(frozen=True)
+class ArmStart:
+    """Measured joint pose required for each explicit ARM in a work-pose trial."""
+    joints_deg: tuple
+    tolerance_deg: float
+    movej_from_joints_deg: tuple = ()
+    movej_exit_targets: tuple = ()
+
+    def __post_init__(self):
+        object.__setattr__(self, "joints_deg", tuple(_vector(self.joints_deg, 6)))
+        _positive(self.tolerance_deg)
+        if not isinstance(self.movej_from_joints_deg, (list, tuple)):
+            raise ValueError("movej_from_joints_deg must be a list of six-joint poses")
+        origins = []
+        for q in self.movej_from_joints_deg:
+            if (not isinstance(q, (tuple, list))
+                    or not all(isinstance(v, Real) and not isinstance(v, bool) for v in q)):
+                raise ValueError("Each work-start MoveJ origin must contain six numeric joint angles")
+            origins.append(tuple(_vector(q, 6)))
+        if (not isinstance(self.movej_exit_targets, (list, tuple))
+                or any(name not in ("home", "p1") for name in self.movej_exit_targets)):
+            raise ValueError("movej_exit_targets must be a list of 'home' or 'p1' destinations")
+        object.__setattr__(self, "movej_from_joints_deg", tuple(origins))
+        object.__setattr__(self, "movej_exit_targets", tuple(self.movej_exit_targets))
+
+
+@dataclass(frozen=True)
+class TaskLimits:
+    tcp_min_mm: tuple | None
+    tcp_max_mm: tuple | None
+    linear_mm_s: float
+    angular_deg_s: float
+    vel_ratio: float
+    acc_ratio: float
+    rpc_s: float
+    settle_s: float
+    approved: bool = False
+    home: Home | None = None
+    enable_p1: bool = False
+    enforce_tcp_bounds: bool = True
+    tracking_limit: TrackingLimit | None = None
+    detect_tracking_stall: bool = False
+    arm_start: ArmStart | None = None
+
+    def __post_init__(self):
+        if type(self.detect_tracking_stall) is not bool:
+            raise ValueError("detect_tracking_stall must be true or false")
+        if type(self.enforce_tcp_bounds) is not bool:
+            raise ValueError("enforce_tcp_bounds must be true or false")
+        if self.enforce_tcp_bounds:
+            if self.tcp_min_mm is None or self.tcp_max_mm is None:
+                raise ValueError("tcp_min_mm and tcp_max_mm are required when enforce_tcp_bounds is true")
+            low, high = _vector(self.tcp_min_mm, 3), _vector(self.tcp_max_mm, 3)
+            if np.any(low >= high):
+                raise ValueError("Each workspace minimum must be below its maximum")
+            object.__setattr__(self, "tcp_min_mm", tuple(low))
+            object.__setattr__(self, "tcp_max_mm", tuple(high))
+        _positive(self.linear_mm_s, self.angular_deg_s, self.vel_ratio, self.acc_ratio,
+                  self.rpc_s, self.settle_s)
+        if self.vel_ratio > 1 or self.acc_ratio > 10:
+            raise ValueError("Task Absolute ratios exceed the official Collector range")
+
+    def pose(self, value):
+        pose = _vector(value, 6)
+        if self.enforce_tcp_bounds and (
+                np.any(pose[:3] < self.tcp_min_mm) or np.any(pose[:3] > self.tcp_max_mm)):
+            raise ValueError("TCP target outside the approved workspace")
+        return pose
+
+
+def load_operation(path):
+    spec = json.loads(path.read_text())
+    options = dict(spec["limits"])
+    if spec.get("wired_usb_confirmed") is not True or options.get("approved") is not True:
+        raise ValueError("Explicit operator approval and a wired USB Xbox are required")
+    home = options.pop("home", None)
+    tracking = options.pop("tracking_limit", None)
+    arm_start = options.pop("arm_start", None)
+    options.setdefault("enable_p1", options.pop("enable_candidate_a", False))
+    options.setdefault("tcp_min_mm", None)
+    options.setdefault("tcp_max_mm", None)
+    return spec, TaskLimits(**options, home=Home(**home) if home else None,
+                            arm_start=ArmStart(**arm_start) if arm_start is not None else None,
+                            tracking_limit=TrackingLimit(**tracking) if tracking is not None else None)
+
+
+class _DeadlineStub:
+    """Supply a gRPC deadline to the SDK's existing unary RPC calls."""
+
+    def __init__(self, stub, seconds):
+        self.stub, self.seconds = stub, seconds
+
+    def __getattr__(self, name):
+        rpc = getattr(self.stub, name)
+
+        def call(*args, **kwargs):
+            try:
+                return rpc(*args, timeout=self.seconds, **kwargs)
+            except grpc.RpcError as exc:
+                code = getattr(exc, "code", None)
+                if code is not None and code() is grpc.StatusCode.DEADLINE_EXCEEDED:
+                    raise RuntimeError(f"{name}: StatusCode.DEADLINE_EXCEEDED (deadline {self.seconds:g} s)") from exc
+                raise
+
+        return call
+
+
+def _ack(response, command, *, read=False):
+    if read and "response" not in response:
+        return response  # SDK RTDE/GetTeleOpState can omit the optional envelope.
+    status = response.get("response", response)
+    if str(status.get("code")) != "0":
+        raise RuntimeError(f"{command} rejected or unconfirmed: {status}")
+    return response
+
+
+@contextmanager
+def guarded_xbox_scheduler(config, *, robot, xbox, mark7, limits, lock_path, camera=None, release_trace=None,
+                           recording_timing=None):
+    """Own the foreground Collector and its devices for the duration of the context."""
+    if limits.approved is not True:
+        raise ValueError("Explicit approval of Task Absolute limits is required")
+    (robot_id,) = config.robot_config.robot_ids
+    if (xbox.max_pos_speed * 1000 > limits.linear_mm_s
+            or np.rad2deg(xbox.max_rot_speed) > limits.angular_deg_s):
+        raise ValueError("Xbox speed ceilings exceed the approved limits")
+    if "p" not in config.data_to_collect.get("proprio", ()):
+        raise ValueError("Official Collector requires TCP proprioception")
+    if not {"tele_abs_control", "gripper_command"}.issubset(config.data_to_collect.get("control", ())):
+        raise ValueError("Official Collector requires Task Absolute and binary gripper keys")
+    params = config.robot_config.robot_params[robot_id]
+    control = dict(params["control"], vel_scale=limits.vel_ratio, acc_scale=limits.acc_ratio)
+    if limits.home:
+        control.update(move_vel_scale=limits.home.vel_ratio, move_acc_scale=limits.home.acc_ratio)
+    # The pinned ROBOT_CONFIG validator accepts lists but raises on None.
+    home_pos = list(limits.home.joints_deg) if limits.home is not None else []
+    robot_config = replace(config.robot_config, robot_params={robot_id: dict(
+        params, control=MappingProxyType(control), home_pos=home_pos)})
+    # The official default Home calls only MoveJ. No gripper or custom mode/recovery hooks.
+    extra = EXTRA_CONFIG(control_post_process_fn=config.task_config.extra_config.control_post_process_fn)
+    config = replace(config, robot_config=robot_config,
+                     task_config=replace(config.task_config, extra_config=extra))
+    with Path(lock_path).open("a") as lock:
+        flock(lock, LOCK_EX | LOCK_NB)
+        xbox.enable_p1 = limits.enable_p1 is True and limits.home is not None
+        xbox.enable_work_start = limits.arm_start is not None and limits.home is not None
+        xbox.tracking_limit = limits.tracking_limit
+        xbox.max_target_step_mm = limits.linear_mm_s * xbox.control_dt
+        scheduler = create_xbox_scheduler(
+            config, robot=robot, xbox=xbox, mark7=mark7, camera=camera,
+            scheduler_type=partial(_GuardedScheduler, xbox=xbox, limits=limits, release_trace=release_trace,
+                                   recording_timing=recording_timing),
+        )
+        try:
+            yield scheduler
+        finally:
+            scheduler.close()
+
+
+class _GuardedScheduler(DataCollectionScheduler):
+    """Reuse the Collector loop and writer, own its lifecycle and SDK send boundary."""
+
+    def __init__(self, *, robot, xbox, limits, release_trace=None, recording_timing=None, **kwargs):
+        (arm,) = robot.values()
+        self.xbox, self.limits = xbox, limits
+        self._release_trace = release_trace
+        self._stall_detector = None
+        self._stall_evidence = None
+        self._recording_timing = recording_timing
+        self.dataset = None
+        self.episode_result = ""
+        self.saving_episode = False
+        self.latest_robot_state = None
+        self.phase = "disarmed"
+        self.error = None
+        self.stop_confirmed = False
+        self.pending_episode = False
+        self.shutdown = False
+        self._pending_signal = None
+        self._owned_motion = None
+        self._home_request = None
+        self._leaving_work_start = False
+        self._last_target = self._sent_at = None
+        self._frame_state = None
+        self._arm_request_at = None
+        self._soft_stopping = False
+        self._stopping = False
+        self._connection_flag_optional = None
+        self._sdk = arm.robot_client
+        control, rtde = self._sdk.control, self._sdk.rtde
+        self._sdk.control = _DeadlineStub(control, limits.rpc_s)
+        self._sdk.rtde = _DeadlineStub(rtde, limits.rpc_s)
+        arm.robot_client = self  # Expose only the SDK operations used by this Collector.
+        xbox.set_motion_permitted(False)
+        try:
+            super().__init__(robot=robot, **kwargs)
+            self._control = self.robot_config.robot_params[self.robot_ids[0]]["control"]
+            self._official_gripper = self.robot_cluster.move_gripper
+            self.robot_cluster.move_gripper = self._move_gripper
+        except BaseException:
+            arm.robot_client = self._sdk
+            self._sdk.control, self._sdk.rtde = control, rtde
+            raise
+
+    def get_robot_data(self):
+        if self._release_trace is not None or self._stall_detector is not None:
+            self._state_request_at = monotonic()
+        state = _ack(self._sdk.get_robot_data(), "GetControlData", read=True)
+        if self._release_trace is not None or self._stall_detector is not None:
+            self._state_reply_at = monotonic()
+        if self._recording_timing is not None:
+            self._recording_timing.observe_robot()
+        if state.get("sim_mode") is not False:
+            raise RuntimeError("Connected physical controller state required")
+        connected = state.get("is_robot_connected")
+        if self._connection_flag_optional is None:
+            # Resolve at startup only. A dropped flag in a strict session stays a fault.
+            self._connection_flag_optional = (
+                connected is False and version("neuromeka") == "3.4.2.2" and self._is_approved_ga12()
+            )
+            if self._connection_flag_optional:
+                _LOG.warning("Indy7 GA12 / SDK 3.4.2.2 compatibility: SDK is_robot_connected=%r", connected)
+        if connected is not True and not (connected is False and self._connection_flag_optional):
+            raise RuntimeError("Connected physical controller state required")
+        self._frame_state = state
+        self.latest_robot_state = state
+        return state
+
+    def _is_approved_ga12(self):
+        info = _ack(self._sdk.get_control_info(), "GetControlInfo")
+        return (info.get("robot_model", "").strip() == "Indy7"
+                and info.get("control_version", "").strip() in _GA12_CONTROL_VERSIONS)
+
+    def _require_ready_drives(self, *, check_controller=False):
+        if not self._connection_flag_optional:
+            return
+        if check_controller and not self._is_approved_ga12():
+            raise RuntimeError("Controller identity no longer matches the approved Indy7 GA12")
+        drives = _ack(self._sdk.get_servo_data(), "GetServoData", read=True)
+        servos, brakes = drives.get("servo_actives", ()), drives.get("brake_actives", ())
+        if (len(servos) != 6 or not all(value is True for value in servos)
+                or len(brakes) != 6 or not all(value is False for value in brakes)):
+            raise RuntimeError("Indy7 GA12 requires six active servos and six released brakes")
+
+    def _motion_data(self):
+        status = _ack(self._sdk.get_motion_data(), "GetMotionData", read=True)
+        if self._release_trace is not None:
+            self._release_trace.observe_motion(monotonic(), self.phase, status)
+        return status
+
+    def _is_idle(self, state=None, motion=None):
+        if state is None:
+            state = self.get_robot_data()
+        if state["op_state"] != ROBOT_STATE.IDLE:
+            return False
+        if motion is None:
+            motion = self._motion_data()
+        return (motion["is_in_motion"] is False and motion["is_stopping"] is False
+                and motion["motion_queue_size"] == 0)
+
+    def _require_idle(self):
+        state = self.get_robot_data()
+        if not self._is_idle(state):
+            raise RuntimeError("Idle with no motion, stopping or queued motion is required")
+        return state
+
+    def _is_task_absolute(self, state=None, *, observation=None):
+        if observation is not None:
+            observation.update(dict.fromkeys(("op_state", "op_state_ok", "mode", "mode_ok",
+                                              "method", "method_ok", "drives_ok"), "skipped"))
+        if state is None:
+            state = self.get_robot_data()
+        op_state = state["op_state"]
+        if observation is not None:
+            observation.update(op_state=op_state, op_state_ok=op_state == ROBOT_STATE.TELE_OP)
+        if op_state != ROBOT_STATE.TELE_OP:
+            return False
+        state = _ack(self._sdk.get_teleop_state(), "GetTeleOpState", read=True)
+        if observation is not None:
+            observation.update(mode=state.get("mode"), method=state.get("method"),
+                               mode_ok=state.get("mode") == control_msgs.TELE_RAW,
+                               method_ok=state.get("method") == control_msgs.TELE_TASK_ABSOLUTE)
+        if state["mode"] != control_msgs.TELE_RAW or state["method"] != control_msgs.TELE_TASK_ABSOLUTE:
+            return False
+        if observation is not None and self._connection_flag_optional:
+            observation["drives_ok"] = False
+        self._require_ready_drives()
+        if observation is not None and self._connection_flag_optional:
+            observation["drives_ok"] = True
+        return True
+
+    def _wait(self, condition, seconds, message):
+        end = monotonic() + seconds
+        while monotonic() < end:
+            self._check_interrupt()
+            if condition():
+                return
+            sleep(min(0.02, max(0.0, end - monotonic())))
+        raise TimeoutError(message)
+
+    def _teleop_event(self, event, **details):
+        if self._release_trace is not None:
+            self._release_trace.observe_teleop(monotonic(), self.phase, event, details)
+
+    def _stop_teleop(self, reason):
+        self._teleop_event("stop_request", reason=reason)
+        reply = self._sdk.stop_teleop()
+        self._teleop_event("stop_reply", response=reply.get("response", reply))
+        _ack(reply, "StopTeleOp")
+
+    def set_idle(self, robot_id):
+        # The official finish hook relinquishes our TeleOp. Startup and Home only verify Idle.
+        if self.phase == "armed" and self._owned_motion == "teleop":
+            self._end_motion()
+        else:
+            state = self._require_idle()
+            if self.phase == "home":
+                self._check_work_start_route(state)
+
+    def set_teleop(self, robot_id, mode="task_abs"):
+        # The official start hook must observe permission. It must never obtain it.
+        self._check_interrupt()
+        if (mode != "task_abs" or self.phase != "armed" or self._owned_motion != "teleop"
+                or not self.xbox.motion_permitted or self.shutdown):
+            raise RuntimeError("Collector requires a verified explicit ARM "
+                               f"(phase={self.phase}, owner={self._owned_motion}, "
+                               f"Xbox permitted={self.xbox.motion_permitted}, requested mode={mode})")
+
+        observation = {}
+        last_observation = None
+
+        def confirm_entry():
+            nonlocal last_observation
+            verified = self._is_task_absolute(observation=observation)
+            if observation != last_observation:
+                last_observation = observation.copy()
+                self._teleop_event("collector_entry", **observation)
+            if verified:
+                return True
+            if observation["op_state"] != ROBOT_STATE.IDLE:
+                raise RuntimeError(f"Collector entry mode mismatch: {observation}")
+            return False
+
+        if not confirm_entry():
+            _LOG.warning("Collector entry read Idle after ARM, rechecking without StartTeleOp: %s", observation)
+
+            def check_entry_again():
+                request = self.xbox.poll_operator()
+                if self.xbox.last_error is not None:
+                    raise RuntimeError(self.xbox.last_error)
+                if request is OperatorRequest.DISARM:
+                    raise _OperatorDisarmed
+                return confirm_entry()
+
+            self._wait(check_entry_again, min(_ENTRY_READBACK_S, self.limits.settle_s),
+                       f"Task Absolute mode lost before Collector entry: {observation}")
+        print("ARM verified. Menu starts/ends an episode; Share stops and discards it.")
+
+    def _arm(self):
+        if self.phase != "disarmed" or self.shutdown or self.pending_episode:
+            return False
+        if not self.xbox.check_neutral() or self.xbox.take_operator_request() is not None:
+            return False
+        last_observation = None
+        retryable = True
+        confirmed = False
+        readback_at = None
+        start = self.limits.arm_start
+
+        def start_pose_mismatch(state, stage):
+            joints = _vector(state["q"], 6)
+            error = np.abs(joints - start.joints_deg)
+            accepted = bool(error.max() <= start.tolerance_deg)
+            self._teleop_event("arm_start_pose", stage=stage, accepted=accepted, measured_q_deg=joints.tolist(),
+                               target_q_deg=list(start.joints_deg), tolerance_deg=start.tolerance_deg)
+            if not accepted:
+                axis = int(error.argmax())
+                return (f"This profile requires the work start pose for every ARM. "
+                        f"J{axis + 1} differs by {error[axis]:.2f}° (allowed ±{start.tolerance_deg:g}°). "
+                        f"Measured q (deg) {joints.round(2).tolist()}. "
+                        f"Work start q (deg) {np.round(start.joints_deg, 2).tolist()}.")
+
+        def require_neutral():
+            neutral = self.xbox.check_neutral()
+            request = self.xbox.take_operator_request()
+            if not neutral or request is not None:
+                raise RuntimeError(self.xbox.last_error or "Xbox no longer neutral or operator request during ARM")
+
+        def observe_mode():
+            nonlocal last_observation, retryable, confirmed
+            require_neutral()
+            readback_due = monotonic() >= readback_at
+            if last_observation is not None and not readback_due:
+                return False
+            observation = {}
+            try:
+                verified = self._is_task_absolute(observation=observation)
+            finally:
+                if observation != last_observation:
+                    last_observation = observation
+                    self._teleop_event("arm_readback", **observation)
+                    _LOG.warning("ARM +%.1f ms state %s", (monotonic() - self._arm_request_at) * 1000,
+                                 observation)
+            retryable = retryable and (verified or observation["op_state"] == ROBOT_STATE.IDLE)
+            if not readback_due:
+                return False
+            confirmed = verified
+            return confirmed or retryable
+
+        def ready_to_start():
+            require_neutral()
+            state = self.get_robot_data()
+            if not self._is_idle(state):
+                return False
+            self.limits.pose(state["p"])
+            if start is not None and (reason := start_pose_mismatch(state, "before_start")):
+                raise RuntimeError(f"Work start pose changed during ARM. {reason}")
+            return True
+
+        try:
+            state = self._require_idle()
+            self.limits.pose(state["p"])
+            if start is not None:
+                if reason := start_pose_mismatch(state, "request"):
+                    self.episode_result = f"DISARM. {reason}"
+                    print(self.episode_result, flush=True)
+                    return False
+                self.episode_result = ""
+            self._require_ready_drives(check_controller=True)
+            if not self.xbox.check_neutral() or self.xbox.take_operator_request() is not None:
+                return False
+            self.phase = "arming"
+            self.stop_confirmed = False
+            for attempt in range(2):
+                if attempt:
+                    self._require_idle()
+                    require_neutral()
+                    _LOG.warning("ARM read Idle at the official confirmation point, retrying once")
+                self._stop_teleop("arm_retry" if attempt else "arm_reset")
+                self._wait(ready_to_start, self.limits.settle_s, "ARM reset Idle unconfirmed")
+                self._require_ready_drives(check_controller=bool(attempt))
+                require_neutral()
+                last_observation, retryable = None, True
+                self._owned_motion = "teleop"  # A timeout does not rule out controller acceptance.
+                self.robot[self.robot_ids[0]].start_teleop(mode="task_abs")
+                readback_at = monotonic() + _ARM_READBACK_S
+                self._wait(observe_mode, self.limits.settle_s, "Task Absolute mode unconfirmed")
+                if confirmed:
+                    break
+            if not confirmed:
+                raise TimeoutError("Task Absolute mode unconfirmed")
+            require_neutral()
+            self._teleop_event("arm_confirmed", **last_observation)
+            self.xbox.set_motion_permitted(True)
+            self.phase = "armed"
+            self.stop_confirmed = False
+            self._last_target = self._sent_at = None
+            return True
+        except BaseException as exc:
+            failed_at = monotonic() if self._arm_request_at is not None else None
+            self._end_motion(exc)
+            self._teleop_event("arm_failed", error=self.error, idle_stop_confirmed=self.stop_confirmed)
+            if failed_at is not None:
+                _LOG.warning("ARM +%.1f ms failed error=%s last_state=%s",
+                             (failed_at - self._arm_request_at) * 1000, exc, last_observation)
+                _LOG.warning("ARM +%.1f ms idle_stop_confirmed=%s",
+                             (monotonic() - self._arm_request_at) * 1000, self.stop_confirmed)
+            if not isinstance(exc, Exception):
+                raise
+            return False
+        finally:
+            self._arm_request_at = None
+
+    def start_teleop(self, method):
+        self._check_interrupt()
+        if self.phase != "arming" or self.shutdown or method != control_msgs.TELE_TASK_ABSOLUTE:
+            raise RuntimeError("Unauthorized StartTeleOp")
+        _LOG.warning("ARM StartTeleOp request mode=%d method=%d", control_msgs.TELE_RAW, method)
+        self._arm_request_at = monotonic()
+        self._teleop_event("start_request", mode=control_msgs.TELE_RAW, method=method)
+        reply = self._sdk.start_teleop(method=method)
+        status = reply.get("response", reply)
+        self._teleop_event("start_reply", response=status)
+        _LOG.warning("ARM +%.1f ms StartTeleOp response code=%r msg=%r",
+                     (monotonic() - self._arm_request_at) * 1000, status.get("code"), status.get("msg"))
+        _ack(reply, "StartTeleOp")
+
+    def movetelel_abs(self, tpos, vel_ratio, acc_ratio):
+        if (self.phase != "armed" or not self._collection_triggered or self.shutdown
+                or not self.xbox.motion_permitted or not (self.xbox.recording_active or self._soft_stopping)):
+            raise RuntimeError("Unauthorized Task Absolute target")
+        dt = self.robot_config.control_dt
+        # Preserve the lower bound on send spacing used by the per-period displacement limits.
+        if self._sent_at is not None and not self._soft_stopping:
+            sleep(max(0.0, dt - (monotonic() - self._sent_at)))
+        target = self.limits.pose(tpos)
+        trace_state = {} if (self._release_trace is not None and not self._soft_stopping
+                             or self._stall_evidence is not None) else None
+        if self._soft_stopping:
+            if not np.array_equal(target, self._last_target) or not self._is_task_absolute(observation=trace_state):
+                raise RuntimeError("Official Soft Stop requires the last acknowledged target in Task Absolute mode")
+            request = self.xbox.poll_operator()
+            if self.xbox.last_error is not None:
+                raise RuntimeError(self.xbox.last_error)
+            if request is OperatorRequest.DISARM:
+                raise _OperatorDisarmed
+        else:
+            state = self._frame_state
+            if state is None or not self._is_task_absolute(state, observation=trace_state):
+                raise RuntimeError("Task Absolute mode was not confirmed for this frame")
+            previous = self._last_target
+            if previous is None:
+                previous = self.limits.pose(self.get_robot_data()["p"])
+            linear = np.linalg.norm(target[:3] - previous[:3])
+            relative = rpy_matrix(np.deg2rad(previous[3:])).T @ rpy_matrix(np.deg2rad(target[3:]))
+            skew = (relative[2, 1] - relative[1, 2], relative[0, 2] - relative[2, 0],
+                    relative[1, 0] - relative[0, 1])
+            angular = np.rad2deg(np.arctan2(np.linalg.norm(skew), np.trace(relative) - 1))
+            max_linear, max_angular = self.limits.linear_mm_s * dt, self.limits.angular_deg_s * dt
+            if linear > max_linear + 1e-8 or angular > max_angular + 1e-6:
+                elapsed = "first command" if self._sent_at is None else f"{monotonic() - self._sent_at:.6f} s"
+                raise ValueError(
+                    "TCP target exceeds the approved per-period displacement "
+                    f"(linear {linear:.6f}/{max_linear:.6f} mm, angular {angular:.6f}/{max_angular:.6f} deg, "
+                    f"control_dt={dt:g} s, since last send={elapsed})"
+                )
+        self._frame_state = None
+        self._check_interrupt()
+        if not self.xbox.sample_is_current() or self.shutdown:
+            raise RuntimeError("Xbox sample expired before send or shutdown requested")
+        # Use this send's existing mode and drive checks, including the first Soft Stop resend.
+        if self._stall_evidence is not None:
+            self._teleop_event("tracking_stall", readback=trace_state, soft_stop=self._soft_stopping,
+                               withheld_target_mm_deg=target.tolist(), **self._stall_evidence)
+            raise RuntimeError("Task Absolute tracking stall after acknowledged MoveTeleL commands")
+        self._sent_at = monotonic()
+        # Always send the validated, immutable official settings, including during Soft Stop.
+        reply = None
+        try:
+            reply = self._sdk.movetelel_abs(tpos=target.tolist(), vel_ratio=self._control["vel_scale"],
+                                           acc_ratio=self._control["acc_scale"])
+        finally:
+            if not self._soft_stopping and (self._release_trace is not None or self._stall_detector is not None):
+                received_at = monotonic() if reply is not None else None
+            if self._release_trace is not None and not self._soft_stopping:
+                self._release_trace.record_send(self._sent_at, received_at, target, reply, teleop=trace_state)
+        _ack(reply, "MoveTeleL")
+        if self._stall_detector is not None and not self._soft_stopping:
+            self._stall_detector.acknowledge(target, active=self.xbox.motion_input_active,
+                                             measured_step_mm=self.xbox.measured_translation_step_mm,
+                                             sent_at=self._sent_at, ack_at=received_at)
+        self._last_target = target.copy()
+        if self.xbox.translation_reference == "measured_tcp":
+            self.xbox.last_acked_xyz = self._last_target[:3]
+        if self._recording_timing is not None and not self._soft_stopping:
+            self._recording_timing.arm_action(self._sent_at)
+
+    def _move_gripper(self, mode, value):
+        self._check_interrupt()
+        if (self.phase != "armed" or self._last_target is None or self.shutdown
+                or not self.xbox.motion_permitted or not self.xbox.sample_is_current()):
+            raise RuntimeError("Gripper command requires current authorized Collector input")
+        self._official_gripper(mode, value)
+        if self._recording_timing is not None and not self._soft_stopping:
+            self._recording_timing.gripper_done()
+
+    def exec_soft_stop(self, last_action, control_period, mode="task_abs"):
+        if (self.xbox.recording_finished and self.xbox.motion_permitted
+                and not self.shutdown and self._last_target is not None):
+            self._soft_stopping = True
+            try:
+                super().exec_soft_stop(last_action, control_period, mode)
+            finally:
+                self._soft_stopping = False
+        elif self.xbox.last_error is None and self.xbox.take_operator_request() is OperatorRequest.DISARM:
+            raise _OperatorDisarmed
+        else:
+            raise RuntimeError(self.xbox.last_error or "Collector input ended without operator confirmation")
+
+    def _end_motion(self, error=None):
+        self._stopping = True
+        self.xbox.set_motion_permitted(False)
+        self.xbox.take_operator_request()
+        self._collection_triggered = False
+        if self.phase == "fault" and self._owned_motion is None:
+            self._stopping = False
+            return
+        self.phase = "fault" if error is not None else "disarmed"
+        self.error = None if error is None else str(error) or type(error).__name__
+        motion, self._owned_motion = self._owned_motion, None
+        if motion is None:
+            self._stopping = False
+            return
+        self.stop_confirmed = False
+        try:
+            if motion == "teleop":
+                try:
+                    self._stop_teleop("fault" if error is not None else "disarm")
+                    self._wait(self._is_idle, self.limits.settle_s, "StopTeleOp Idle unconfirmed")
+                    self.stop_confirmed = True
+                    return
+                except Exception as exc:
+                    self.phase = "fault"
+                    self.error = f"{self.error + '; ' if self.error else ''}{exc}"
+            _ack(self._sdk.stop_motion(stop_category=StopCategory.CAT2), "StopMotion CAT2")
+            self._wait(self._is_idle, self.limits.settle_s, "CAT2 Idle unconfirmed")
+            self.stop_confirmed = True
+        except Exception as exc:
+            self.phase = "fault"
+            self.error = f"{self.error + '; ' if self.error else ''}{exc}"
+        finally:
+            self._stopping = False
+
+    def collect_buffer(self):
+        self._check_interrupt()
+        self._frame_state = None
+        if self._recording_timing is not None:
+            self._recording_timing.begin_frame()
+        if self._release_trace is None and self._stall_detector is None:
+            return super().collect_buffer()
+        started_at = monotonic()
+        observation = super().collect_buffer()
+        robot_id = self.robot_ids[0]
+        state = self._frame_state
+        if self._release_trace is not None:
+            self._release_trace.observe_frame(started_at, self._state_reply_at, observation[f"p_{robot_id}"],
+                                              state.get("q", []), op_state=state["op_state"],
+                                              requested_at=self._state_request_at)
+        if self._stall_detector is not None:
+            self._stall_evidence = self._stall_detector.observe(
+                state["p"], state.get("q"), requested_at=self._state_request_at, observed_at=self._state_reply_at,
+                in_teleop=state["op_state"] == ROBOT_STATE.TELE_OP)
+        return observation
+
+    def exec_collection(self, mode="current"):
+        if mode == "start":
+            return self.home()  # Home then require a new Share edge. No automatic ARM.
+        if (mode != "current" or self.phase != "armed" or self.pending_episode
+                or self._collection_triggered or self.shutdown):
+            return False
+        self._collection_triggered = True
+        try:
+            if self.limits.detect_tracking_stall:
+                self._stall_detector = TrackingStallDetector(self.robot_config.control_dt)
+            if self._release_trace is not None:
+                self._release_trace.begin_episode()
+            if self._recording_timing is not None:
+                self._recording_timing.reset()
+            self._collection_fn()  # Official loop in the foreground so exceptions propagate.
+            self.pending_episode = (self.phase == "disarmed" and self.stop_confirmed and not self.shutdown
+                                    and self.xbox.recording_finished and self.data_collector.traj_len > 0)
+        except _OperatorDisarmed:
+            self._end_motion()
+        except BaseException as exc:
+            self._end_motion(exc)
+            if not isinstance(exc, Exception):
+                raise
+        finally:
+            self._stall_detector = None
+            self._stall_evidence = None
+            if self._owned_motion is not None:
+                self._end_motion("Collector exited without stop")
+            if self._release_trace is not None:
+                self._release_trace.finish_episode(frames=self.data_collector.traj_len, phase=self.phase,
+                                                   error=self.error, stop_confirmed=self.stop_confirmed)
+            if not self.pending_episode:
+                if self.data_collector.traj_len:
+                    self.episode_result = "Episode discarded before save."
+                self.data_collector.init_data_buffer()
+                if self._recording_timing is not None:
+                    self._recording_timing.reset()
+        return self.pending_episode
+
+    def exec_home_movement(self, wait=False):
+        return self.home()
+
+    def _check_work_start_route(self, state):
+        start = self.limits.arm_start
+        if start is None:
+            return
+        joints = _vector(state["q"], 6)
+        if self._home_request is OperatorRequest.WORK_START:
+            if any(np.max(np.abs(joints - origin)) <= start.tolerance_deg for origin in start.movej_from_joints_deg):
+                return
+            target = "work_start"
+        else:
+            target = "p1" if self._home_request is OperatorRequest.P1 else "home"
+            at_start = np.max(np.abs(joints - start.joints_deg)) <= start.tolerance_deg
+            if at_start and target in start.movej_exit_targets:
+                self._leaving_work_start = True
+                return
+            # An approved exit must still originate at work start on the final Idle read.
+            if not at_start and not self._leaving_work_start:
+                return
+        self._teleop_event("work_start_movej_locked", target=target, measured_q_deg=joints.tolist())
+        raise _WorkStartRouteLocked(f"MoveJ to {target} is locked from measured J1–J6 "
+                                    f"{joints.round(2).tolist()}°. Check the field-approved route in the trial profile.")
+
+    def home(self, request=None):
+        home = self.limits.home
+        p1 = request is OperatorRequest.P1
+        work_start = request is OperatorRequest.WORK_START
+        if p1 and self.limits.enable_p1 is not True:
+            return False
+        if work_start and self.limits.arm_start is None:
+            return False
+        if (home is None or self.phase != "disarmed" or self.shutdown or self.pending_episode
+                or self.saving_episode or self._collection_triggered or not self.xbox.check_neutral(home_request=request)
+                or self.xbox.take_operator_request() is not None):
+            return False
+        target = _P1_JOINTS_DEG if p1 else home.joints_deg
+        name = _MOVEJ_NAMES.get(request, "Home")
+        tolerance = home.tolerance_deg
+        if work_start:
+            target = self.limits.arm_start.joints_deg
+            tolerance = min(tolerance, self.limits.arm_start.tolerance_deg)
+        try:
+            self.phase = "home"
+            self._home_request = request
+            self.stop_confirmed = False
+            params = self.robot_config.robot_params[self.robot_ids[0]]
+            original = params["home_pos"]
+            try:
+                params["home_pos"] = list(target)
+                super().exec_home_movement(wait=False)
+            finally:
+                params["home_pos"] = original
+
+            def arrived():
+                if not self.xbox.check_neutral(home_request=request) or self.xbox.take_operator_request() is not None:
+                    raise RuntimeError(f"Xbox invalid or operator request during {name}")
+                state = self.get_robot_data()
+                if self._release_trace is not None:
+                    self._release_trace.observe_home(monotonic(), state)
+                motion = self._motion_data()
+                if motion["traj_state"] in (common_msgs.TRAJ_ERROR, common_msgs.TRAJ_CANCELLING):
+                    raise RuntimeError(f"{name} trajectory failed or was cancelled")
+                joints = _vector(state["q"], 6)
+                return self._is_idle(state, motion) and np.max(np.abs(joints - target)) <= tolerance
+
+            self._wait(arrived, home.settle_s, f"{name} target and Idle unconfirmed")
+            self.phase, self._owned_motion = "disarmed", None
+            self.stop_confirmed = True
+            if work_start or self._leaving_work_start:
+                self._teleop_event("work_start_movej_reached", target=name, measured_q_deg=list(self.latest_robot_state["q"]),
+                                   target_q_deg=list(target))
+            if self.limits.arm_start is not None:
+                self.episode_result = f"{name} reached. DISARM."
+            return True
+        except _WorkStartRouteLocked as exc:
+            # The existing Idle read confirmed a stationary arm; no SDK move was sent.
+            self.phase, self.stop_confirmed = "disarmed", True
+            self.episode_result = f"DISARM. {exc}"
+            print(self.episode_result, flush=True)
+            return False
+        except BaseException as exc:
+            self._end_motion(exc)
+            if not isinstance(exc, Exception):
+                raise
+            return False
+        finally:
+            self._home_request = None
+            self._leaving_work_start = False
+
+    def movej(self, jtarget, vel_ratio, acc_ratio, blending_type):
+        home = self.limits.home
+        target = self.robot_config.robot_params[self.robot_ids[0]]["home_pos"]
+        if (self.phase != "home" or self.shutdown or home is None or self._owned_motion is not None
+                or tuple(jtarget) != tuple(target) or (vel_ratio, acc_ratio) != (home.vel_ratio, home.acc_ratio)):
+            raise RuntimeError("Unauthorized MoveJ")
+        state = self._require_idle()
+        observed_at = monotonic() if self._release_trace is not None else None
+        name = _MOVEJ_NAMES.get(self._home_request, "Home")
+        self._check_work_start_route(state)
+        self._require_ready_drives(check_controller=True)
+        if not self.xbox.check_neutral(home_request=self._home_request) or self.xbox.take_operator_request() is not None:
+            raise RuntimeError(f"Xbox not neutral or new request before {name} send")
+        self._check_interrupt()
+        self._owned_motion = "home"
+        if self._release_trace is not None:
+            if self._home_request is OperatorRequest.WORK_START or self._leaving_work_start:
+                self._teleop_event("work_start_movej_send", target=name, measured_q_deg=list(state["q"]),
+                                   target_q_deg=list(jtarget))
+            self._release_trace.begin_home(name, observed_at, state)
+        _ack(self._sdk.movej(jtarget=jtarget, vel_ratio=vel_ratio, acc_ratio=acc_ratio,
+                             blending_type=blending_type), f"MoveJ {name}")
+
+    def poll_operator(self):
+        request = self.xbox.poll_operator()
+        if self.xbox.last_error is not None:
+            self._end_motion(self.xbox.last_error)
+        elif request is OperatorRequest.ARM:
+            self._arm()
+        elif request is OperatorRequest.DISARM:
+            self._end_motion()
+        elif request in (OperatorRequest.HOME, OperatorRequest.P1, OperatorRequest.WORK_START):
+            self.home(request)
+
+    def select_dataset(self, dataset):
+        if (self.phase != "disarmed" or self.pending_episode or self._collection_triggered
+                or self.saving_episode or self.shutdown or self._recording_timing is None):
+            return False
+        collector = self.data_collector
+        collector.DATA_DIR = str(dataset.path / "data" / collector.task_name)
+        collector.DATA_VIZ_DIR = str(dataset.path / "viz" / collector.task_name)
+        collector.traj_num = dataset.next_episode
+        self._recording_timing.directory = dataset.path / "timing"
+        self.dataset = dataset
+        self.episode_result = ""
+        return True
+
+    def key(self, char):
+        if self.shutdown or self.phase == "fault":
+            return False
+        if char in ("1", "2"):
+            return self.home()
+        if char == "3":
+            return self.exec_collection()
+        if self.pending_episode and char in ("s", "e"):
+            episode_id = self.data_collector.traj_num
+            frames = self.data_collector.traj_len
+            if char == "s" and self.dataset is not None:
+                try:
+                    self.dataset.check_save(episode_id)
+                    if not frames or len(self._recording_timing.rows) != frames:
+                        raise ValueError("Timing does not match the pending Episode")
+                except (OSError, ValueError) as exc:
+                    self.episode_result = f"Episode {episode_id}: {exc}"
+                    print(self.episode_result, flush=True)
+                    return False
+            self.saving_episode = char == "s"
+            self.pending_episode = False
+            try:
+                if char == "s":
+                    self.data_collector.save_data_buffer()
+                    if self._recording_timing is not None:
+                        self._recording_timing.save(episode_id, frames)
+                    if self.dataset is None:
+                        self.data_collector.visualize_last_data()
+                    else:
+                        try:
+                            self.data_collector.visualize_last_data()
+                        finally:
+                            home = self.limits.home
+                            references = [] if home is None else [("home", home.joints_deg, home.tolerance_deg)]
+                            if home is not None and self.limits.enable_p1:
+                                references.append(("p1", _P1_JOINTS_DEG, home.tolerance_deg))
+                            start = self.limits.arm_start
+                            if start is not None:
+                                references.append(("work_start", start.joints_deg, start.tolerance_deg))
+                            self.dataset.register(episode_id, frames, self._recording_timing.rows, references)
+                    self.episode_result = f"Episode {episode_id} saved."
+                else:
+                    self.episode_result = f"Episode {episode_id} discarded."
+            except Exception as exc:
+                if self.dataset is None:
+                    raise
+                self.episode_result = f"Episode {episode_id}: {exc}"
+                print(self.episode_result, flush=True)
+                return False
+            finally:
+                self.data_collector.init_data_buffer()
+                if self._recording_timing is not None:
+                    self._recording_timing.reset()
+                self.saving_episode = False
+            if char == "e":
+                print("Not saved", flush=True)
+            return True
+        return False
+
+    def _signal(self, signum, frame):
+        if not self.shutdown:
+            self.shutdown = True
+            if not self._stopping:
+                raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    def _check_interrupt(self):
+        if self._pending_signal is not None:
+            signum = self._pending_signal()
+            if signum is not None:
+                self._signal(signum, None)
+
+    def run(self, read_key, *, allow_save=True, read_gui_key=None, pending_signal=None):
+        """Read nonblocking operator keys while disarmed; ARM enters official wait for Menu."""
+        self._pending_signal = pending_signal
+        handlers = ({sig: signal.signal(sig, self._signal) for sig in (signal.SIGINT, signal.SIGTERM)}
+                    if pending_signal is None else {})
+        try:
+            while not self.shutdown and self.phase != "fault":
+                self._check_interrupt()
+                key = read_key()
+                if allow_save or key != "s":
+                    self.key(key)
+                if read_gui_key is not None:
+                    key = read_gui_key()
+                    if allow_save or key != "s":
+                        self.key(key)
+                self.poll_operator()
+                if self.phase == "armed":
+                    self.exec_collection()
+                    while read_key():
+                        pass  # Keys entered during TeleOp cannot trigger a later Home/save.
+                    if self.stop_confirmed:
+                        print("DISARM. Controller reported Idle with stopped motion and an empty queue.")
+                    if self.pending_episode:
+                        print("Press s to save or e to discard." if allow_save else "Press e to discard.")
+                sleep(self.robot_config.control_dt)
+            return self.phase != "fault"
+        except KeyboardInterrupt as exc:
+            if self._owned_motion is not None:
+                self._end_motion(exc)
+            return self.phase != "fault"
+        finally:
+            self.shutdown = True
+            try:
+                if self._owned_motion is not None:
+                    self._end_motion("Foreground exited before confirmed stop")
+            finally:
+                self._pending_signal = None
+                for sig, handler in handlers.items():
+                    signal.signal(sig, handler)
+
+    def close(self):
+        self.shutdown = True
+        try:
+            if self._owned_motion is not None:
+                self._end_motion("Session closed before confirmed stop")
+        finally:
+            try:
+                self.xbox.exit()
+            finally:
+                # Drop the official camera handlers after stopping arm commands.
+                self.camera = {}
+                gripper = self.robot[self.robot_ids[0]].gripper_client
+                if gripper is not None:
+                    gripper.close()

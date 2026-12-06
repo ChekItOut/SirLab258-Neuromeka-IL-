@@ -1,0 +1,54 @@
+base:
+  policy_class: act
+  task_name: capstone_act_rgb
+  seed: 0
+  num_workers: 4
+  logging: false
+
+train:
+  num_epochs: 1000
+  batch_size: 128
+  success_detector_batch_size: 32
+  lr: 1.0e-5
+  lr_backbone: 1.0e-5
+  weight_decay: 1.0e-4
+
+policy:
+  robot_mode: single_robot_gripper
+  control_mode: task_space
+  temporal_ensemble_momentum: null
+  n_action_steps: 10
+  n_obs_steps: 1
+  chunk_size: 20
+  input_shapes:
+    observation.images.rgb.cam1: [3, 224, 224]
+    observation.images.rgb.cam2: [3, 224, 224]
+    observation.qpos: [6]
+    observation.qvel: [6]
+    observation.prev_gripper_command: [1]
+  output_shapes:
+    action.end_pos: [3]
+    action.end_ori: [6]
+    action.gripper_command: [1]
+  input_normalization_modes:
+    observation.images.rgb.cam1: mean_std
+    observation.images.rgb.cam2: mean_std
+    observation.qpos: mean_std
+    observation.qvel: mean_std
+  output_normalization_modes:
+    action.end_pos: mean_std
+  vision_backbone: resnet18
+  pretrained_backbone_weights: ResNet18_Weights.IMAGENET1K_V1
+  replace_final_stride_with_dilation: false
+  pre_norm: false
+  dim_model: 512
+  n_heads: 8
+  dim_feedforward: 3200
+  feedforward_activation: relu
+  n_encoder_layers: 4
+  n_decoder_layers: 1
+  use_vae: true
+  latent_dim: 32
+  n_vae_encoder_layers: 4
+  dropout: 0.1
+  kl_weight: 10.0

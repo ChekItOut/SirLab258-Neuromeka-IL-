@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:-}" in
+    ""|-h|--help)
+        cat <<'USAGE'
+Usage: ./scripts/bin/act COMMAND [ARGS]
+  record      Collect episodes with Xbox, optionally with --gui
+  dataset     List, create, inspect or validate datasets
+  preprocess  Stage and preprocess selected train/validation/test datasets
+  train       Train in a prepared official workspace
+  eval        Run offline checkpoint inference on a processed episode
+USAGE
+        exit 0
+        ;;
+    record|dataset|preprocess|train|eval) command_name="$1"; shift ;;
+    *) printf 'Unavailable ACT command: %s\n' "$1" >&2; exit 2 ;;
+esac
+
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../act/workspace.sh"
+export PYTHONPATH="$ACT_ROOT"
+
+case "$command_name" in
+    record)
+        export PYTHONPATH="$ACT_ROOT:$ACT_IL_REPO/deploy:$ACT_IL_REPO/train/nrmk_il/src"
+        exec "$ACT_ROOT/.venv_deploy/bin/python" -B -m scripts.act.collect "$@"
+        ;;
+    dataset)
+        exec "$ACT_VENV/bin/python" -B -m scripts.act.dataset "$@"
+        ;;
+    preprocess)
+        exec bash "$ACT_ROOT/scripts/act/prepare_training.sh" "$@"
+        ;;
+    train)
+        if [[ $# == 0 || "$1" == --help || "$1" == -h ]]; then
+            printf 'Usage: ./scripts/bin/act train PREPARED_WORKSPACE [Hydra overrides]\n'
+            exit 0
+        fi
+        work="$(realpath -e -- "$1")"
+        shift
+        if [[ ! -f "$work/config/capstone_act_rgb.yaml" || ! -f "$work/imitate.py" ||
+              ! -d "$work/processed_data/capstone_act_rgb" ]]; then
+            printf 'Use the workspace printed by act preprocess.\n' >&2
+            exit 2
+        fi
+        cd "$work"
+        export PYTHONPATH="$work/nrmk_il/src"
+        exec "$ACT_VENV/bin/python" -B imitate.py --config-name capstone_act_rgb "$@"
+        ;;
+    eval)
+        if [[ $# == 0 || "$1" == --help || "$1" == -h ]]; then
+            printf 'Usage: ./scripts/bin/act eval CHECKPOINT_DIR PROCESSED_EPISODE RESULT_NPZ [--device cpu|cuda]\n'
+            exit 0
+        fi
+        export PYTHONPATH="$ACT_ROOT:$ACT_IL_REPO/deploy:$ACT_IL_REPO/train/nrmk_il/src"
+        export MPLBACKEND=Agg
+        exec "$ACT_ROOT/.venv_deploy/bin/python" -B -m tools.diagnostics.deploy_check infer deploy \
+            --device cpu --match-training-rgb "$@"
+        ;;
+esac

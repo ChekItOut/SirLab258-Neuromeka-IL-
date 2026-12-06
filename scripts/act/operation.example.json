@@ -1,0 +1,41 @@
+{
+  "devices": {
+    "ip": "192.168.1.114",
+    "xbox": null,
+    "mark7_port": null,
+    "share_code": null
+  },
+  "wired_usb_confirmed": false,
+  "limits": {
+    "approved": false,
+    "enforce_tcp_bounds": true,
+    "tcp_min_mm": null,
+    "tcp_max_mm": null,
+    "linear_mm_s": 10.0,
+    "angular_deg_s": 2.0,
+    "vel_ratio": 0.05,
+    "acc_ratio": 0.5,
+    "rpc_s": 0.5,
+    "settle_s": 2.0,
+    "tracking_limit": {
+      "position_start_mm": 15.0,
+      "position_full_mm": 35.0,
+      "rotation_start_deg": 3.0,
+      "rotation_full_deg": 10.0
+    },
+    "detect_tracking_stall": true,
+    "enable_p1": true,
+    "home": {
+      "joints_deg": [0.005221, 40.003174, -129.99664, 90.00087, 0.000435, 90.507],
+      "vel_ratio": 5.0,
+      "acc_ratio": 5.0,
+      "tolerance_deg": 0.5,
+      "settle_s": 120.0
+    }
+  },
+  "xbox": {
+    "max_pos_speed": 0.010,
+    "max_rot_speed": 0.020,
+    "speed_level": 1
+  }
+}

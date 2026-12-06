@@ -1,0 +1,62 @@
+{
+  "devices": {
+    "ip": "192.168.1.114",
+    "xbox": "/dev/input/by-id/usb-Microsoft_Controller_3039373030353130383832313231-event-joystick",
+    "mark7_port": "/dev/serial/by-id/usb-Arduino_LLC_Arduino_Micro-if00",
+    "share_code": null
+  },
+  "wired_usb_confirmed": true,
+  "limits": {
+    "approved": true,
+    "enforce_tcp_bounds": false,
+    "tcp_min_mm": null,
+    "tcp_max_mm": null,
+    "linear_mm_s": 200.0,
+    "angular_deg_s": 28.65,
+    "vel_ratio": 0.1,
+    "acc_ratio": 0.5,
+    "rpc_s": 0.5,
+    "settle_s": 2.0,
+    "enable_p1": true,
+    "home": {
+      "joints_deg": [
+        0.005221,
+        40.003174,
+        -129.99664,
+        90.00087,
+        0.000435,
+        90.507
+      ],
+      "vel_ratio": 16.0,
+      "acc_ratio": 5.0,
+      "tolerance_deg": 0.5,
+      "settle_s": 120.0
+    },
+    "tracking_limit": {
+      "position_start_mm": 15.0,
+      "position_full_mm": 35.0,
+      "rotation_start_deg": 3.0,
+      "rotation_full_deg": 10.0
+    },
+    "detect_tracking_stall": true,
+    "arm_start": {
+      "joints_deg": [
+        43.849361,
+        22.962401,
+        -137.340755,
+        66.737001,
+        48.938397,
+        123.705194
+      ],
+      "tolerance_deg": 0.5,
+      "movej_from_joints_deg": [],
+      "movej_exit_targets": []
+    }
+  },
+  "xbox": {
+    "max_pos_speed": 0.2,
+    "max_rot_speed": 0.5,
+    "speed_level": 1,
+    "translation_reference": "measured_tcp"
+  }
+}
