@@ -155,9 +155,6 @@ def main():
     args = parser.parse_args()
     if args.team_qp:
         args.joint_solver = "team_qp"
-        from scripts.act.team_joint import FIELD_APPROVAL_PENDING
-        if FIELD_APPROVAL_PENDING:
-            parser.error(FIELD_APPROVAL_PENDING)
     if args.work_start_route is not None and args.joint_solver not in ("mobility_qp", "team_qp"):
         parser.error("--work-start-route requires --trial-qp or --team-qp")
     if not (args.gui or args.dataset or args.new_dataset is not None or args.run_dir):
@@ -316,7 +313,7 @@ def _record(args, run, spec, limits, dataset, writer, gui):
                                           else spec["xbox"].get("translation_reference", "previous_target")),
                 ("joint_relative" if team is not None else "joint_absolute" if args.joint_solver else "task_absolute"): {
                     "vel_ratio": limits.vel_ratio, "acc_ratio": limits.acc_ratio},
-                "tracking_limit": spec["limits"].get("tracking_limit"),
+                "tracking_limit": None if team is not None else spec["limits"].get("tracking_limit"),
                 "detect_tracking_stall": limits.detect_tracking_stall,
                 **({"arm_start": spec["limits"]["arm_start"]} if limits.arm_start is not None else {}),
                 **({"trial_work_start_movej": args.trial_work_start_movej} if args.trial_work_start_movej else {}),
@@ -331,6 +328,7 @@ def _record(args, run, spec, limits, dataset, writer, gui):
             if team is not None:
                 profile["team_parameters"] = team.parameters
                 profile["team_sdk_speed"] = args.team_qp
+                profile["tcp_step_limit_applied"] = False
             if args.movej_work_start is not None:
                 profile["work_start_route"] = {"path": str((args.work_start_route or QP_WORK_START_ROUTE).resolve()),
                                                "home": asdict(limits.home), "enable_p1": limits.enable_p1,

@@ -535,6 +535,7 @@ class RecorderWindow:
                            if frame_count else 0.0)
                 fps = (frame_count - 1) / elapsed if elapsed > 0 else 0
                 recording = session.xbox.recording_active
+                waiting_for_ack = recording and session.xbox.team_controller is not None and frame_count == 0
                 pending, saving = session.pending_episode, session.saving_episode
                 stopping = (session._stopping or session._soft_stopping
                             or session.phase == "armed" and not recording
@@ -554,6 +555,8 @@ class RecorderWindow:
                     state_text, color = "저장 대기", "#8a5614"
                 elif stopping:
                     state_text, color = "정지 중", "#8a5614"
+                elif waiting_for_ack:
+                    state_text, color = "첫 관절 ACK 대기", "#8a5614"
                 elif recording:
                     state_text, color = "녹화 중", "#b42332"
                 else:
@@ -570,7 +573,9 @@ class RecorderWindow:
                     q = "  ".join(f"{value:.2f}" for value in observation["q"])
                     p = "  ".join(f"{value:.2f}" for value in observation["p"])
                     update_label(pose, text=f"관절 (°)  {q}\nTCP (mm, °)  {p}")
-                update_label(result, text="\n".join(msg for msg in (self.message, session.episode_result, session.error) if msg),
+                capture_hint = "학습할 파지·개방은 첫 접근 동작 후 ‘녹화 중’이 표시되면 조작하세요." if waiting_for_ack else ""
+                messages = (self.message, capture_hint, session.episode_result, session.error)
+                update_label(result, text="\n".join(msg for msg in messages if msg),
                              style="Error.Footer.TLabel" if session.error else "Footer.TLabel")
                 can_change = (session.phase == "disarmed" and not recording and not pending
                               and not saving and not session._collection_triggered and not session.shutdown

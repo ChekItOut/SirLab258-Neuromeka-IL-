@@ -11,7 +11,6 @@ from .team_qp.qp_core import JOINT_MAX_DEG, JOINT_MIN_DEG, qp_step
 
 
 PARAMETERS = Path(__file__).with_name("team_qp") / "indy7.yaml"
-FIELD_APPROVAL_PENDING = "Team Joint Relative hardware deployment awaits the operator's TCP-limit, stop and first-ACK decisions"
 
 
 def _joy_axis(fraction):

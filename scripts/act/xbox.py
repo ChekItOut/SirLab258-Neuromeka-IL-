@@ -260,6 +260,10 @@ class XboxDevice(BaseDevice):
         return self._active
 
     @property
+    def gripper_input_edge(self):
+        return any(self._gripper_edges)
+
+    @property
     def rotation_step_active(self):
         return self._rotation_step is not None and np.any(self._rotation_step)
 
@@ -481,6 +485,8 @@ class XboxDevice(BaseDevice):
             self._record_down = True
             self.transform.init_robot_end.pos = pose[:3]
             self.transform.init_robot_end.rot = rpy_matrix(np.deg2rad(pose[3:]))
+            if self.team_controller is not None:
+                print("ACT capture ready, waiting for the first Joint Relative MoveTeleJ ACK.", flush=True)
             return self._output(pose.tolist(), button=True)
 
         self._start_pose = None
@@ -517,7 +523,7 @@ class XboxDevice(BaseDevice):
             self.recording_finished = True
             return self._output(self.transform.apply(), button=True)
 
-        if any(self._gripper_edges):
+        if self.gripper_input_edge:
             self.gripper = int(self._gripper_edges[1])
         if self.team_controller is not None:
             # The Collector asks for a TCP-shaped buffer slot. The dispatcher

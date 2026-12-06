@@ -192,9 +192,6 @@ def guarded_xbox_scheduler(config, *, robot, xbox, mark7, limits, lock_path, cam
     if limits.approved is not True:
         raise ValueError("Explicit approval of Task Absolute limits is required")
     if team_controller is not None:
-        from .team_joint import FIELD_APPROVAL_PENDING
-        if FIELD_APPROVAL_PENDING:
-            raise ValueError(FIELD_APPROVAL_PENDING)
         xbox.use_team_input(team_controller)
     (robot_id,) = config.robot_config.robot_ids
     if (xbox.max_pos_speed * 1000 > limits.linear_mm_s
@@ -221,7 +218,7 @@ def guarded_xbox_scheduler(config, *, robot, xbox, mark7, limits, lock_path, cam
         work_start_route = work_start_route or limits.arm_start
         xbox.enable_p1 = limits.enable_p1 is True and limits.home is not None
         xbox.enable_work_start = work_start_route is not None and limits.home is not None
-        xbox.tracking_limit = limits.tracking_limit
+        xbox.tracking_limit = limits.tracking_limit if team_controller is None else None
         xbox.max_target_step_mm = limits.linear_mm_s * xbox.control_dt
         scheduler = create_xbox_scheduler(
             config, robot=robot, xbox=xbox, mark7=mark7, camera=camera,
@@ -247,6 +244,7 @@ class _GuardedScheduler(DataCollectionScheduler):
         self._team = team_controller
         self._saved_teleop_params = None
         self._team_buffer = None
+        self._team_gripper_frame_ready = False
         self._use_qp = False
         if joint_controller is not None:
             from .joint_teleop import IncrementalJointQP
@@ -328,6 +326,7 @@ class _GuardedScheduler(DataCollectionScheduler):
         return state
 
     def _stage_team_frame(self, **data):
+        self._team_gripper_frame_ready = False
         self._team_buffer = data
 
     def _team_parameters(self, *, restore=False):
@@ -474,7 +473,11 @@ class _GuardedScheduler(DataCollectionScheduler):
 
             self._wait(check_entry_again, min(_ENTRY_READBACK_S, self.limits.settle_s),
                        f"{self._mode_name} mode lost before Collector entry: {observation}")
-        print("ARM verified. Menu starts/ends an episode; Share stops and discards it.")
+        if self._team is not None:
+            print("ARM verified. Menu opens capture. The first accepted arm movement starts ACT recording. "
+                  "Wait for the recording confirmation before a grasp or release needed for training.", flush=True)
+        else:
+            print("ARM verified. Menu starts/ends an episode; Share stops and discards it.")
 
     def _arm(self):
         if self.phase != "disarmed" or self.shutdown or self.pending_episode:
@@ -692,14 +695,13 @@ class _GuardedScheduler(DataCollectionScheduler):
         if not self.xbox.sample_is_current() or self.shutdown:
             raise RuntimeError("Xbox sample expired before send or shutdown requested")
         if self._stall_evidence is not None:
-            self._teleop_event("tracking_stall", readback=readback, soft_stop=False,
-                               withheld_target_mm_deg=target.tolist(), **self._stall_evidence)
-            raise RuntimeError("Joint Relative tracking stall after acknowledged MoveTeleJ commands")
+            self._raise_tracking_stall(target, readback)
 
         if candidate is None:
             if self._release_trace is not None:
                 self._release_trace.record_hold(target, joint_target=self._last_joint_target, teleop=readback)
             if target is None:
+                self._team_gripper_frame_ready = True
                 return
             if self._recording_timing is not None:
                 self._recording_timing.hold_action()
@@ -724,6 +726,16 @@ class _GuardedScheduler(DataCollectionScheduler):
 
         frame[f"tele_abs_control_{self.robot_ids[0]}"] = target.copy()
         self._append_team_frame(**frame)
+        if self.data_collector.traj_len == 1:
+            print("ACT recording active. First Joint Relative MoveTeleJ ACK recorded.", flush=True)
+        self._team_gripper_frame_ready = True
+
+    def _raise_tracking_stall(self, target, readback, *, stopping=False):
+        self._teleop_event("tracking_stall", readback=readback, soft_stop=stopping,
+                           withheld_target_mm_deg=target.tolist() if target is not None else None,
+                           **self._stall_evidence)
+        command = "MoveTeleJ" if self._joint_controller is not None else "MoveTeleL"
+        raise RuntimeError(f"{self._mode_name} tracking stall after acknowledged {command} commands")
 
     def movetelej_abs(self, jpos, vel_ratio, acc_ratio):
         # Only the official joint_abs Soft Stop calls this raw joint entry.
@@ -784,9 +796,7 @@ class _GuardedScheduler(DataCollectionScheduler):
             raise RuntimeError("Xbox sample expired before send or shutdown requested")
         command = "MoveTeleJ" if self._joint_controller is not None else "MoveTeleL"
         if self._stall_evidence is not None:
-            self._teleop_event("tracking_stall", readback=trace_state, soft_stop=self._soft_stopping,
-                               withheld_target_mm_deg=target.tolist(), **self._stall_evidence)
-            raise RuntimeError(f"{self._mode_name} tracking stall after acknowledged {command} commands")
+            self._raise_tracking_stall(target, trace_state, stopping=self._soft_stopping)
         reply = None
         vel, acc = self._control["vel_scale"], self._control["acc_scale"]
         self._sent_at = monotonic()
@@ -830,14 +840,39 @@ class _GuardedScheduler(DataCollectionScheduler):
 
     def _move_gripper(self, mode, value):
         self._check_interrupt()
-        if (self.phase != "armed" or self._last_target is None or self.shutdown
+        if self._team is None:
+            permitted = self._last_target is not None
+        else:
+            # The official loop calls Mark7 after this tick's mode, input and
+            # arm dispatch have succeeded, including a skipped neutral tick.
+            permitted = self._team_gripper_frame_ready and self.xbox.recording_active
+            self._team_gripper_frame_ready = False
+        if (self.phase != "armed" or not permitted or self.shutdown
                 or not self.xbox.motion_permitted or not self.xbox.sample_is_current()):
             raise RuntimeError("Gripper command requires current authorized Collector input")
+        before_first_ack = self._team is not None and self._last_target is None
+        if before_first_ack:
+            if not self.xbox.gripper_input_edge:
+                return
+            mark7 = self.robot[self.robot_ids[0]].gripper_client
+            previous = mark7.last_written_command
         self._official_gripper(mode, value)
+        if before_first_ack and previous != mark7.last_written_command:
+            command = mark7.last_written_command
+            self._teleop_event("gripper_before_first_joint_ack", gripper_command=command)
+            print(f"Mark7 {'open' if command else 'grasp'} command sent before ACT recording. "
+                  "Training includes gripper actions from the first accepted arm movement.", flush=True)
         if self._recording_timing is not None and not self._soft_stopping:
             self._recording_timing.gripper_done()
 
     def exec_soft_stop(self, last_action, control_period, mode="task_abs"):
+        if (self._team is not None and self.xbox.recording_finished
+                and self.xbox.motion_permitted and not self.shutdown):
+            # The official finish hook immediately calls set_idle -> _end_motion.
+            # Replaying the absolute-mode Soft Stop here changes relative semantics.
+            if self._stall_evidence is not None:
+                self._raise_tracking_stall(None, {"op_state": self._frame_state["op_state"]}, stopping=True)
+            return
         if (self.xbox.recording_finished and self.xbox.motion_permitted
                 and not self.shutdown and self._last_target is not None):
             self._soft_stopping = True
@@ -855,6 +890,8 @@ class _GuardedScheduler(DataCollectionScheduler):
 
     def _end_motion(self, error=None):
         self._stopping = True
+        self._team_gripper_frame_ready = False
+        self._team_buffer = None
         self.xbox.set_motion_permitted(False)
         self.xbox.take_operator_request()
         self._collection_triggered = False
@@ -942,6 +979,9 @@ class _GuardedScheduler(DataCollectionScheduler):
             if not self.pending_episode:
                 if self.data_collector.traj_len:
                     self.episode_result = "Episode discarded before save."
+                elif self._team is not None and self.phase == "disarmed" and self.xbox.recording_finished:
+                    self.episode_result = "첫 관절 ACK 전에 종료했습니다. 기록된 Episode가 없습니다."
+                    print(self.episode_result, flush=True)
                 self.data_collector.init_data_buffer()
                 if self._recording_timing is not None:
                     self._recording_timing.reset()

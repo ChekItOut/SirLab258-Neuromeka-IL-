@@ -1777,7 +1777,6 @@ class TaskAbsoluteTests(unittest.TestCase):
     def test_qp_ack_fk_roundtrips_through_rgb_hdf5_and_act_preprocessing(self):
         self.check_joint_recording(self.joint_fixture(j4=175., qp=True), "mobility_qp")
 
-    @patch("scripts.act.team_joint.FIELD_APPROVAL_PENDING", "")
     def test_team_relative_ack_and_neutral_hold_roundtrip_through_rgb_hdf5(self):
         from scripts.act.collect import collection_config
         from scripts.act.dataset import CAMERAS, TASK, validate
@@ -1808,18 +1807,20 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.rpc.joints[0] += .2
             self.rpc.tcp = model.pose(self.rpc.joints).tolist()
             left = (1., 0., 0., 0., 0., 0., 0.)
-            # Only the raw transport/Recorder contract is under test. Simulate the unresolved
-            # pre-first-ACK and Menu/Soft Stop decisions; the official finish still verifies Idle.
-            gripper = session.robot_cluster.move_gripper
-            def gripper_after_ack(**kwargs):
-                if session._last_target is not None:
-                    gripper(**kwargs)
+            before_ack = []
 
-            with (patch.object(session, "exec_soft_stop"),
-                  patch.object(session.robot_cluster, "move_gripper", side_effect=gripper_after_ack)):
-                self.assertTrue(self.episode(session, XboxSample(1., NEUTRAL), XboxSample(1., left, grasp=True),
-                                             XboxSample(1., left), XboxSample(1., NEUTRAL, open=True),
-                                             XboxSample(1., NEUTRAL, record=True)), session.error)
+            def acknowledge_move():
+                before_ack.append((self.gripper.last_written_command, session.data_collector.traj_len,
+                                   len(timing.rows)))
+                return common_msgs.Response(code=0)
+
+            self.rpc.fail["MoveTeleJ"] = acknowledge_move
+            self.assertTrue(self.episode(session, XboxSample(1., NEUTRAL, grasp=True),
+                                         XboxSample(1., left), XboxSample(1., left),
+                                         XboxSample(1., NEUTRAL, open=True),
+                                         XboxSample(1., NEUTRAL, record=True)), session.error)
+            self.assertEqual(before_ack, [(0, 0, 0), (0, 1, 1)])
+            self.assertEqual(self.gripper.last_written_command, 1)
             self.assertTrue(session.stop_confirmed)
             self.assertEqual(session.phase, "disarmed")
             self.assertEqual(session.data_collector.traj_len, 3)
@@ -1854,26 +1855,64 @@ class TaskAbsoluteTests(unittest.TestCase):
             np.testing.assert_array_equal(raw["p_0"][:], np.tile(np.float32(self.rpc.tcp), (3, 1)))
         self.check_preprocessed_actions(train, expected, [[0.], [0.], [1.]])
 
-    @patch("scripts.act.team_joint.FIELD_APPROVAL_PENDING", "")
-    def test_team_relative_rejected_move_stops_and_discards(self):
+    def open_team_session(self, *, release_trace=None):
         from scripts.act.team_joint import TeamJointTeleop
-        from tools.diagnostics.release_trace import ReleaseTrace
 
         model = self.joint_fixture()
         self.limits = replace(self.limits, linear_mm_s=200., angular_deg_s=28.65)
         self.rpc.method = control_msgs.TELE_JOINT_RELATIVE
         self.config.robot_config.control_dt = self.xbox.control_dt = 1. / 30.
-        self.rpc.fail["MoveTeleJ"] = lambda: common_msgs.Response(code=39, msg="rejected")
+        return self.task.guarded_xbox_scheduler(
+            self.config, robot=self.robot, xbox=self.xbox, mark7=self.gripper, limits=self.limits,
+            lock_path=self.tmp / "test.lock", camera={"wrist": self.camera}, release_trace=release_trace,
+            joint_controller=model, team_controller=TeamJointTeleop())
+
+    def test_team_relative_gripper_only_then_menu_stops_without_empty_episode(self):
+        from tools.diagnostics.release_trace import ReleaseTrace
+
         trace = ReleaseTrace()
-        with self.task.guarded_xbox_scheduler(
-                self.config, robot=self.robot, xbox=self.xbox, mark7=self.gripper, limits=self.limits,
-                lock_path=self.tmp / "test.lock", camera={"wrist": self.camera}, release_trace=trace,
-                joint_controller=model, team_controller=TeamJointTeleop()) as session:
+        with self.open_team_session(release_trace=trace) as session:
             self.arm(session)
             self.assertEqual(session.phase, "armed", session.error)
-            # Only the lead-in gripper call precedes the rejected SDK reply.
-            with patch.object(session.robot_cluster, "move_gripper"):
-                self.assertFalse(self.episode(session, XboxSample(1., (1., 0., 0., 0., 0., 0., 0.))))
+            self.assertFalse(self.episode(session, XboxSample(1., NEUTRAL, open=True),
+                                          XboxSample(1., NEUTRAL, grasp=True),
+                                          XboxSample(1., NEUTRAL, record=True)))
+            self.assertEqual(self.gripper.last_written_command, 0)
+            self.assertEqual(session.phase, "disarmed", session.error)
+            self.assertTrue(session.stop_confirmed)
+            self.assertNotIn("MoveTeleJ", self.rpc.sent)
+            self.assertEqual(self.rpc.sent.count("StopTeleOp"), 2)  # ARM preparation and Menu
+            self.expect_unsaved(session)
+        events = trace.save(self.tmp / "gripper.json")["teleop_events"]
+        self.assertEqual([e["gripper_command"] for e in events if e["event"] == "gripper_before_first_joint_ack"],
+                         [1, 0])
+
+    def test_team_relative_menu_stop_refusal_uses_cat2_and_discards(self):
+        with self.open_team_session() as session:
+            self.arm(session)
+            self.assertEqual(session.phase, "armed", session.error)
+            self.rpc.fail["StopTeleOp"] = lambda: common_msgs.Response(code=39, msg="stop rejected")
+            self.assertFalse(self.episode(session, XboxSample(1., (1., 0., 0., 0., 0., 0., 0.)),
+                                          XboxSample(1., NEUTRAL, record=True)))
+            self.assertEqual(self.rpc.sent[-3:], ["MoveTeleJ", "StopTeleOp", "StopMotion"])
+            req, = [req for name, req, _ in self.rpc.calls if name == "StopMotion"]
+            self.assertEqual(req.category, StopCategory.CAT2)
+            self.assertTrue(session.stop_confirmed)
+            self.assertEqual(session.phase, "fault")
+            self.assertIn("39", session.error)
+            self.expect_unsaved(session)
+
+    def test_team_relative_rejected_move_stops_and_discards(self):
+        from tools.diagnostics.release_trace import ReleaseTrace
+
+        self.rpc.fail["MoveTeleJ"] = lambda: common_msgs.Response(code=39, msg="rejected")
+        trace = ReleaseTrace()
+        with self.open_team_session(release_trace=trace) as session:
+            self.arm(session)
+            self.assertEqual(session.phase, "armed", session.error)
+            self.assertFalse(self.episode(session, XboxSample(1., (1., 0., 0., 0., 0., 0., 0.), grasp=True)))
+            # Neither the initial neutral Menu nor the rejected simultaneous grasp writes Mark7.
+            self.transport.write.assert_not_called()
             self.assertEqual(session.phase, "fault")
             self.assertTrue(session.stop_confirmed)
             self.assertIn("39", session.error)
