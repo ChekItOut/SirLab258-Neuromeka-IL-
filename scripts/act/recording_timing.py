@@ -111,16 +111,18 @@ class TimedCamera:
 
 
 class RecordingTiming:
-    def __init__(self, directory, cameras, *, action_source=None, joint_solver=None):
+    def __init__(self, directory, cameras, *, action_source=None, joint_solver=None, control_dt_s=None):
         self.directory = directory
         self.cameras = cameras
         self.action_source = action_source
         self.joint_solver = joint_solver
+        self.control_dt_s = control_dt_s
         self.reset()
 
     def reset(self):
         self.rows = []
         self.frame = None
+        self._last_ack_at = None
 
     def begin_frame(self):
         self.frame = {"frame_host_s": monotonic()}
@@ -130,15 +132,26 @@ class RecordingTiming:
         if self.frame is not None and "robot_observed_host_s" not in self.frame:
             self.frame["robot_observed_host_s"] = monotonic()
 
-    def arm_action(self, sent_at):
+    def arm_action(self, sent_at, *, accepted_at=None):
+        self._last_ack_at = monotonic() if accepted_at is None else accepted_at
         self.frame.update(
-            arm_sent_host_s=sent_at, arm_accepted_host_s=monotonic(),
+            arm_sent_host_s=sent_at, arm_accepted_host_s=self._last_ack_at,
             camera={name: camera.last_read for name, camera in self.cameras.items()},
         )
         self.rows.append(self.frame)
 
+    def hold_action(self):
+        """A recorded observation may reuse a previously ACKed relative target."""
+        if self._last_ack_at is not None:
+            self.frame.update(
+                arm_sent_host_s=None, arm_accepted_host_s=None, action_source_ack_host_s=self._last_ack_at,
+                camera={name: camera.last_read for name, camera in self.cameras.items()},
+            )
+            self.rows.append(self.frame)
+
     def gripper_done(self):
-        self.rows[-1]["gripper_done_host_s"] = monotonic()
+        if self.rows and self.rows[-1] is self.frame:
+            self.frame["gripper_done_host_s"] = monotonic()
 
     def save(self, episode_id, frames):
         if len(self.rows) != frames:
@@ -150,5 +163,7 @@ class RecordingTiming:
                 metadata["action_source"] = self.action_source
             if self.joint_solver is not None:
                 metadata["joint_solver"] = self.joint_solver
+            if self.control_dt_s is not None:
+                metadata["control_dt_s"] = self.control_dt_s
             json.dump(metadata, output, allow_nan=False)
         print(f"Timing saved to {path}", flush=True)

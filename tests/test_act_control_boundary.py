@@ -21,7 +21,7 @@ import grpc
 import h5py
 import numpy as np
 from neuromeka import IndyDCP3, StopCategory, common_msgs, control_msgs
-from neuromeka.proto import rtde_msgs
+from neuromeka.proto import config_msgs, rtde_msgs
 
 from scripts.act.mark7 import Mark7Client, SerialTransport
 from scripts.act.xbox import EvdevXbox, XboxDevice, XboxSample
@@ -63,6 +63,8 @@ class FakeRpc:
             "MoveJ", "GetControlInfo")})
         self.sdk.rtde = SimpleNamespace(**{name: partial(self.call, name) for name in (
             "GetControlData", "GetMotionData", "GetServoData")})
+        self.sdk.config = SimpleNamespace(**{name: partial(self.call, name) for name in (
+            "SetTeleOpParams", "GetTeleOpParams")})
 
     def call(self, name, request, *, timeout):
         self.calls.append((name, request, timeout))
@@ -81,6 +83,8 @@ class FakeRpc:
             return rtde_msgs.MotionData(is_in_motion=self.stuck, motion_queue_size=int(self.stuck))
         if name == "GetTeleOpState":
             return control_msgs.TeleOpState(mode=control_msgs.TELE_RAW, method=self.method)
+        if name == "GetTeleOpParams":
+            return config_msgs.TeleOpParams(smooth_factor=.7, cutoff_freq=10., error_gain=9.)
         if name == "StartTeleOp":
             self.mode = common_msgs.TELE_OP
         if name in ("StopTeleOp", "StopMotion") and not self.stuck:
@@ -1773,6 +1777,112 @@ class TaskAbsoluteTests(unittest.TestCase):
     def test_qp_ack_fk_roundtrips_through_rgb_hdf5_and_act_preprocessing(self):
         self.check_joint_recording(self.joint_fixture(j4=175., qp=True), "mobility_qp")
 
+    @patch("scripts.act.team_joint.FIELD_APPROVAL_PENDING", "")
+    def test_team_relative_ack_and_neutral_hold_roundtrip_through_rgb_hdf5(self):
+        from scripts.act.collect import collection_config
+        from scripts.act.dataset import CAMERAS, TASK, validate
+        from scripts.act.recording_timing import RecordingTiming
+        from scripts.act.team_joint import TeamJointTeleop
+
+        model = self.joint_fixture()
+        origin = np.array([-10.5, -21., -120.5, 120., -52.5, 9.5])
+        self.limits = replace(self.limits, linear_mm_s=200., angular_deg_s=28.65)
+        self.rpc.joints = origin.tolist()
+        self.rpc.tcp = model.pose(origin).tolist()
+        self.rpc.method = control_msgs.TELE_JOINT_RELATIVE
+        train = self.tmp / "train"
+        config = collection_config(train)
+        config.robot_config.control_dt = self.xbox.control_dt = 1. / 30.
+        cameras = {name: Mock(_thread_running=True, last_read=None, get_all=Mock(return_value={
+            "rgb": np.full((480, 640, 3), i, np.uint8), "intrinsics": np.eye(3),
+        })) for i, name in enumerate(CAMERAS, 1)}
+        timing = RecordingTiming(train / "timing", cameras, control_dt_s=config.robot_config.control_dt)
+        timing.directory.mkdir(parents=True)
+        with self.task.guarded_xbox_scheduler(
+                config, robot=self.robot, xbox=self.xbox, mark7=self.gripper, limits=self.limits,
+                lock_path=self.tmp / "test.lock", camera=cameras, joint_controller=model,
+                team_controller=TeamJointTeleop(), recording_timing=timing) as session:
+            self.arm(session)
+            self.assertEqual(session.phase, "armed", session.error)
+            # Allow measured feedback to differ from the relative command's fixed ARM origin.
+            self.rpc.joints[0] += .2
+            self.rpc.tcp = model.pose(self.rpc.joints).tolist()
+            left = (1., 0., 0., 0., 0., 0., 0.)
+            # Only the raw transport/Recorder contract is under test. Simulate the unresolved
+            # pre-first-ACK and Menu/Soft Stop decisions; the official finish still verifies Idle.
+            gripper = session.robot_cluster.move_gripper
+            def gripper_after_ack(**kwargs):
+                if session._last_target is not None:
+                    gripper(**kwargs)
+
+            with (patch.object(session, "exec_soft_stop"),
+                  patch.object(session.robot_cluster, "move_gripper", side_effect=gripper_after_ack)):
+                self.assertTrue(self.episode(session, XboxSample(1., NEUTRAL), XboxSample(1., left, grasp=True),
+                                             XboxSample(1., left), XboxSample(1., NEUTRAL, open=True),
+                                             XboxSample(1., NEUTRAL, record=True)), session.error)
+            self.assertTrue(session.stop_confirmed)
+            self.assertEqual(session.phase, "disarmed")
+            self.assertEqual(session.data_collector.traj_len, 3)
+            self.assertTrue(session.key("s"), session.error)
+        start, = [req for name, req, _ in self.rpc.calls if name == "StartTeleOp"]
+        self.assertEqual((start.mode, start.method), (control_msgs.TELE_RAW, control_msgs.TELE_JOINT_RELATIVE))
+        moves = [req for name, req, _ in self.rpc.calls if name == "MoveTeleJ"]
+        self.assertEqual(len(moves), 2)  # first/last neutral and Menu must not send another target
+        self.assertTrue(all(req.method == control_msgs.TELE_JOINT_RELATIVE for req in moves))
+        motions = [name for name in self.rpc.sent if name != "SetTeleOpParams"]
+        self.assertEqual(motions[-1], "StopTeleOp")
+        self.assertNotIn("MoveTeleL", self.rpc.sent)
+        configured, restored = [req for name, req, _ in self.rpc.calls if name == "SetTeleOpParams"]
+        np.testing.assert_allclose([configured.smooth_factor, configured.cutoff_freq, configured.error_gain],
+                                   [.5, 8., 10.])
+        np.testing.assert_allclose([restored.smooth_factor, restored.cutoff_freq, restored.error_gain],
+                                   [.7, 10., 9.])
+        self.assertNotEqual(list(moves[0].jpos), list(moves[1].jpos))
+        self.assertGreater(self.transport.write.call_count, 0)
+        expected = np.array([model.pose(origin + req.jpos, reference_tcp=self.rpc.tcp)
+                             for req in (moves[0], moves[1], moves[1])], dtype=np.float32)
+        self.assertEqual(len(validate(train)), 1)
+        meta = json.loads((train / "timing/0.json").read_text())
+        self.assertEqual(meta["control_dt_s"], 1. / 30.)
+        active1, active2, neutral = meta["frames"]
+        self.assertLess(active1["arm_accepted_host_s"], active2["arm_accepted_host_s"])
+        self.assertIsNone(neutral["arm_sent_host_s"])
+        self.assertIsNone(neutral["arm_accepted_host_s"])
+        self.assertEqual(neutral["action_source_ack_host_s"], active2["arm_accepted_host_s"])
+        with h5py.File(train / "data" / TASK / "0.h5") as raw:
+            np.testing.assert_array_equal(raw["tele_abs_control_0"][:], expected)
+            np.testing.assert_array_equal(raw["p_0"][:], np.tile(np.float32(self.rpc.tcp), (3, 1)))
+        self.check_preprocessed_actions(train, expected, [[0.], [0.], [1.]])
+
+    @patch("scripts.act.team_joint.FIELD_APPROVAL_PENDING", "")
+    def test_team_relative_rejected_move_stops_and_discards(self):
+        from scripts.act.team_joint import TeamJointTeleop
+        from tools.diagnostics.release_trace import ReleaseTrace
+
+        model = self.joint_fixture()
+        self.limits = replace(self.limits, linear_mm_s=200., angular_deg_s=28.65)
+        self.rpc.method = control_msgs.TELE_JOINT_RELATIVE
+        self.config.robot_config.control_dt = self.xbox.control_dt = 1. / 30.
+        self.rpc.fail["MoveTeleJ"] = lambda: common_msgs.Response(code=39, msg="rejected")
+        trace = ReleaseTrace()
+        with self.task.guarded_xbox_scheduler(
+                self.config, robot=self.robot, xbox=self.xbox, mark7=self.gripper, limits=self.limits,
+                lock_path=self.tmp / "test.lock", camera={"wrist": self.camera}, release_trace=trace,
+                joint_controller=model, team_controller=TeamJointTeleop()) as session:
+            self.arm(session)
+            self.assertEqual(session.phase, "armed", session.error)
+            # Only the lead-in gripper call precedes the rejected SDK reply.
+            with patch.object(session.robot_cluster, "move_gripper"):
+                self.assertFalse(self.episode(session, XboxSample(1., (1., 0., 0., 0., 0., 0., 0.))))
+            self.assertEqual(session.phase, "fault")
+            self.assertTrue(session.stop_confirmed)
+            self.assertIn("39", session.error)
+            motions = [name for name in self.rpc.sent if name != "SetTeleOpParams"]
+            self.assertEqual(motions[-2:], ["MoveTeleJ", "StopTeleOp"])
+            self.expect_unsaved(session)
+        attempt, = trace.save(self.tmp / "rejected.json")["collection_attempts"]
+        self.assertEqual((attempt["send_attempts"], attempt["accepted_moves"]), (1, 0))
+
     def check_joint_recording(self, model, solver):
         from scripts.act.collect import collection_config
         from scripts.act.dataset import CAMERAS, TASK, validate
@@ -1842,6 +1952,11 @@ class TaskAbsoluteTests(unittest.TestCase):
         np.testing.assert_array_equal(sample["tele_abs_control_0"], expected)
         np.testing.assert_array_equal(sample["p_0"], np.tile(np.float32(self.rpc.tcp), (2, 1)))
         self.assertGreater(np.linalg.norm(expected[-1, :3] - sample["p_0"][-1, :3]), .01)
+        self.check_preprocessed_actions(train, expected, [[1.], [0.]])
+
+    def check_preprocessed_actions(self, train, expected, gripper_commands):
+        from scripts.act.dataset import CAMERAS, TASK
+
         # The official CLI locates data relative to its installed helpers; stage them as in prepare_training.sh.
         root = Path(__file__).resolve().parents[1]
         official = root / "external/neuromeka-il/train"
@@ -1856,7 +1971,7 @@ class TaskAbsoluteTests(unittest.TestCase):
         expected_rpy_rad = expected[:, 3:] * np.pi / 180.
         np.testing.assert_allclose(processed["action.end_ori"][:, 0],
                                    [self.task.rpy_matrix(rpy) for rpy in expected_rpy_rad], atol=2e-7)
-        np.testing.assert_array_equal(processed["action.gripper_command"], [[1.], [0.]])
+        np.testing.assert_array_equal(processed["action.gripper_command"], gripper_commands)
         for index, name in enumerate(CAMERAS, start=1):
             self.assertTrue((processed[f"observation.images.rgb.{name}"] == index).all())
 

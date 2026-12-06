@@ -61,18 +61,20 @@ class ReleaseTrace:
         self._home = deque(maxlen=capacity)
         self._attempts = deque(maxlen=64)
         self._frame_count = self._episode = 0
-        self._observed_count = self._acked_count = self._home_run = 0
+        self._observed_count = self._sent_count = self._acked_count = self._home_run = 0
+        self._last_ack_at = None
 
     def begin_episode(self):
         self._episode += 1
-        self._attempt_start = self._observed_count, self._frame_count, self._acked_count
+        self._attempt_start = self._observed_count, self._sent_count, self._acked_count
+        self._last_ack_at = None
         self._last_sample = None
 
     def finish_episode(self, *, frames, phase, error, stop_confirmed):
         observed, sent, acked = self._attempt_start
         self._attempts.append({
             "episode": self._episode, "observed_frames": self._observed_count - observed,
-            "send_attempts": self._frame_count - sent, "accepted_moves": self._acked_count - acked,
+            "send_attempts": self._sent_count - sent, "accepted_moves": self._acked_count - acked,
             "buffered_frames_before_disposition": frames,
             "last_xbox_sample": None if self._last_sample is None else asdict(self._last_sample),
             "final_phase": phase, "error": error, "idle_stop_confirmed": stop_confirmed,
@@ -81,25 +83,39 @@ class ReleaseTrace:
     def observe_frame(self, started_at, observed_at, pose, joints, *, op_state=None, requested_at=None, qdes=None):
         self._observed_count += 1
         self._observation = started_at, requested_at, observed_at, pose, joints, op_state, qdes
-        self._input = None, None, None
+        self._input = None, None, None, None
 
-    def observe_input(self, sample, translation, rotation):
+    def observe_input(self, sample, translation, rotation, *, motion_active=None):
         self._last_sample = sample
-        self._input = sample, translation, rotation
+        self._input = sample, translation, rotation, motion_active
 
     def record_send(self, sent_at, received_at, target, reply, *, teleop=None,
-                    requested_tcp=None, joint_target=None, solve_s=None, ik_hold_reason=None):
+                    requested_tcp=None, joint_target=None, solve_s=None, ik_hold_reason=None,
+                    relative_target=None):
         self._frame_count += 1
+        self._sent_count += 1
         if received_at is not None and str(reply.get("response", reply).get("code")) == "0":
             self._acked_count += 1
+            self._last_ack_at = received_at
         joint = None
         if joint_target is not None:
-            # The Collector may reuse the requested pose after sending. Keep the exact attempt.
-            joint = (np.array(requested_tcp, copy=True), np.array(joint_target, dtype=np.float32, copy=True),
-                     float(solve_s), ik_hold_reason)
+            # In relative mode only the offset is rounded on the wire. The reconstructed
+            # absolute joint angles used for FK retain the precision of the addition.
+            joint = (None if requested_tcp is None else np.array(requested_tcp, copy=True),
+                     np.array(joint_target, dtype=np.float32 if relative_target is None else float, copy=True),
+                     None if solve_s is None else float(solve_s), ik_hold_reason,
+                     None if relative_target is None else np.array(relative_target, dtype=np.float32, copy=True))
             target = np.array(target, copy=True)
         self._frames.append((self._episode, self._frame_count, self._observation, self._input,
-                             sent_at, received_at, target, reply, teleop, joint))
+                             sent_at, received_at, target, reply, teleop, joint, self._last_ack_at))
+
+    def record_hold(self, target, *, joint_target=None, teleop=None):
+        """A team control tick without an SDK call; target is None before the first ACK."""
+        self._frame_count += 1
+        joint = None if joint_target is None else (None, np.array(joint_target, copy=True), None, None, None)
+        self._frames.append((self._episode, self._frame_count, self._observation, self._input,
+                             None, None, None if target is None else np.array(target, copy=True),
+                             None, teleop, joint, self._last_ack_at))
 
     def observe_motion(self, at, phase, status):
         self._motion.append({"observed_at_s": at, "phase": phase, **{
@@ -150,7 +166,9 @@ class ReleaseTrace:
             "clock": "host monotonic seconds; input timestamp is the evdev query start",
             "host_clock": self._clock_anchor,
             "end_host_clock": host_clock_anchor(),
-            "scope": ("recording frames with a MoveTeleJ attempt; excludes Soft Stop"
+            "scope": ("joint-relative recording ticks, including holds without a send; excludes Soft Stop"
+                      if "joint_relative" in (self._profile or {}) or any("relative_target_joints_deg" in r for r in frames)
+                      else "recording frames with a MoveTeleJ attempt; excludes Soft Stop"
                       if "joint_absolute" in (self._profile or {}) or any("target_joints_deg" in row for row in frames)
                       else "recording frames with a MoveTeleL attempt; excludes Soft Stop"),
             "profile": self._profile,
@@ -177,20 +195,24 @@ class ReleaseTrace:
         frames = []
         for _, episode_frames in groupby(self._frames, key=lambda frame: frame[0]):
             previous = accepted = None
-            last_change_at = fixed_at = last_reply_at = None
-            for episode, number, observation, inputs, sent_at, received_at, target, reply, teleop, joint in episode_frames:
+            last_change_at = fixed_at = last_reply_at = last_send_at = None
+            for episode, number, observation, inputs, sent_at, received_at, target, reply, teleop, joint, last_ack in episode_frames:
                 started_at, requested_at, observed_at, pose, joints, op_state, qdes = observation
-                sample, translation, rotation = inputs
+                sample, translation, rotation, motion_active = inputs
                 status = {} if reply is None else reply.get("response", reply)
                 success = received_at is not None and str(status.get("code")) == "0"
                 neutral = None if sample is None else bool(not (np.any(translation) or np.any(rotation)))
+                if motion_active is not None:
+                    # Team J6 jog can send a joint command with zero Cartesian input.
+                    neutral = not motion_active
                 changed = None
                 step_mm = step_deg = None
                 if previous is not None:
-                    goal_mm, goal_deg = _pose_delta(previous["target_tcp_mm_deg"], target)
-                    changed = goal_mm > TARGET_CHANGE_MM or goal_deg > TARGET_CHANGE_DEG
-                    if changed:
-                        last_change_at = sent_at
+                    if previous["target_tcp_mm_deg"] is not None and target is not None:
+                        goal_mm, goal_deg = _pose_delta(previous["target_tcp_mm_deg"], target)
+                        changed = goal_mm > TARGET_CHANGE_MM or goal_deg > TARGET_CHANGE_DEG
+                        if changed:
+                            last_change_at = sent_at
                     step_mm, step_deg = _pose_delta(previous["measured_tcp_mm_deg"], pose)
                 error_mm = error_deg = None
                 if accepted is not None and accepted["response_at_s"] <= (
@@ -209,13 +231,13 @@ class ReleaseTrace:
                     "translation_input": None if sample is None else translation.tolist(),
                     "rotation_input": None if sample is None else rotation.tolist(),
                     "neutral": neutral,
-                    "target_tcp_mm_deg": target.tolist(), "measured_tcp_mm_deg": list(pose),
+                    "target_tcp_mm_deg": None if target is None else target.tolist(), "measured_tcp_mm_deg": list(pose),
                     "measured_joints_deg": list(joints),
                     "op_state": op_state, "teleop_readback": teleop,
                     "sent_at_s": sent_at, "response_at_s": received_at,
                     "sdk_code": status.get("code"), "sdk_msg": status.get("msg"),
                     "frame_interval_s": None if previous is None else started_at - previous["frame_at_s"],
-                    "send_interval_s": None if previous is None else sent_at - previous["sent_at_s"],
+                    "send_interval_s": None if last_send_at is None or sent_at is None else sent_at - last_send_at,
                     "response_interval_s": (None if last_reply_at is None or received_at is None
                                             else received_at - last_reply_at),
                     "sdk_round_trip_s": None if received_at is None else received_at - sent_at,
@@ -225,14 +247,21 @@ class ReleaseTrace:
                     "measured_step_mm": step_mm, "measured_step_deg": step_deg,
                 }
                 if joint is not None:
-                    requested_tcp, joint_target, solve_s, hold_reason = joint
-                    row.update(requested_tcp_mm_deg=requested_tcp.tolist(), target_joints_deg=joint_target.tolist(),
+                    requested_tcp, joint_target, solve_s, hold_reason, relative_target = joint
+                    row.update(requested_tcp_mm_deg=None if requested_tcp is None else requested_tcp.tolist(),
+                               target_joints_deg=joint_target.tolist(),
                                controller_qdes_deg=list(qdes) if qdes is not None else None,
                                solve_s=solve_s, acked=success)
+                    if relative_target is not None:
+                        row["relative_target_joints_deg"] = relative_target.tolist()
                     if hold_reason is not None:
                         row["ik_hold_reason"] = hold_reason
+                if sent_at is None:
+                    row.update(acked=False, action_source_ack_at_s=last_ack)
                 frames.append(row)
                 previous = row
+                if sent_at is not None:
+                    last_send_at = sent_at
                 if received_at is not None:
                     last_reply_at = received_at
                 if success:

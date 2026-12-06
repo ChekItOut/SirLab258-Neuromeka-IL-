@@ -448,6 +448,59 @@ class XboxTests(unittest.TestCase):
 
 
 class RecorderCameraTests(unittest.TestCase):
+    def test_relative_action_timing_records_only_real_sends_and_remembers_held_source(self):
+        from time import monotonic
+        from scripts.act import dataset
+        from scripts.act.recording_timing import RecordingTiming
+        from tools.diagnostics.release_trace import ReleaseTrace
+
+        cameras = {name: Mock(last_read=None) for name in dataset.CAMERAS}
+        timing = RecordingTiming(None, cameras, control_dt_s=1/30)
+        trace = ReleaseTrace(profile={"joint_relative": {}})
+        trace.begin_episode()
+        pose, absolute_joint = np.array(POSE), np.arange(6.) + .00123456789
+        zero = np.zeros(3)
+        for phase in ("before_first_ack", "send", "neutral_hold"):
+            timing.begin_frame()
+            timing.observe_robot()
+            trace.observe_frame(timing.frame["frame_host_s"], timing.frame["robot_observed_host_s"], pose, absolute_joint)
+            # Direct J6 jog is active even when the requested Cartesian vectors are zero.
+            trace.observe_input(XboxSample(monotonic(), NEUTRAL, x=phase == "send"), zero, zero,
+                                motion_active=phase == "send")
+            if phase == "send":
+                sent, ack = monotonic(), monotonic()
+                wire = np.array([.00123456789]*6, dtype=np.float32)
+                timing.arm_action(sent, accepted_at=ack)
+                trace.record_send(sent, ack, pose, {"code": "0"}, joint_target=absolute_joint, relative_target=wire)
+            else:
+                timing.hold_action()
+                pre_ack = phase == "before_first_ack"
+                trace.record_hold(None if pre_ack else pose, joint_target=None if pre_ack else absolute_joint)
+            timing.gripper_done()
+        self.assertEqual(len(timing.rows), 2)
+        active, held = timing.rows
+        self.assertEqual(active["arm_accepted_host_s"], ack)
+        self.assertIsNone(held["arm_sent_host_s"])
+        self.assertIsNone(held["arm_accepted_host_s"])
+        self.assertEqual(held["action_source_ack_host_s"], ack)
+        dataset._timing_report("test", timing.rows)
+        with self.assertRaisesRegex(ValueError, "preceding accepted"):
+            dataset._timing_report("test", [held])
+        trace.finish_episode(frames=2, phase="disarmed", error=None, stop_confirmed=True)
+        with TemporaryDirectory() as tmp:
+            data = trace.save(Path(tmp) / "relative.json")
+        before, sent_row, held_row = data["frames"]
+        self.assertIsNone(before["target_tcp_mm_deg"])
+        self.assertIsNone(before["action_source_ack_at_s"])
+        self.assertEqual(sent_row["relative_target_joints_deg"], wire.tolist())
+        self.assertEqual(sent_row["target_joints_deg"], absolute_joint.tolist())
+        self.assertIsNone(sent_row["requested_tcp_mm_deg"])
+        self.assertFalse(sent_row["neutral"])
+        self.assertTrue(held_row["neutral"])
+        self.assertFalse(held_row["acked"])
+        self.assertEqual(held_row["action_source_ack_at_s"], ack)
+        self.assertEqual(data["collection_attempts"][0]["send_attempts"], 1)
+
     def test_color_only_stream_metadata_and_preview(self):
         from time import monotonic, sleep
         from scripts.act import recording_timing as timing

@@ -2,6 +2,25 @@
 
 Capstone ACT는 [공식 Neuromeka IL](https://github.com/neuromeka-robotics/neuromeka-il/tree/6d3e1bb9bfe7e4886f83141c443df39f7078fad0) `6d3e1bb9bfe7e4886f83141c443df39f7078fad0`의 Task Absolute 파이프라인을 사용합니다. Xbox는 SpaceMouse 입력 계약으로, Mark7은 공식 그리퍼 호출 계약으로 연동합니다. RGB Recorder는 RealSense 컬러 스트림만 엽니다. 기존 QP Teleop과 ROS Workspace는 Base용으로 유지합니다. 오프라인 검증과 운영자가 수행한 실물 검증 결과를 단계별로 기록합니다.
 
+## 팀 QP 이식 · SDK Joint Relative
+
+이식 기준은 `/home/sirlab2/sirlab258`의 설치된 ROS 패키지가 가리키는 현장 작업 트리다. Git HEAD는 `aaff5549a72b857ea24633dac4a5c7bb2eb55624`이고 아래의 미커밋 변경을 포함한다. 배포 환경은 기존 NumPy·PyYAML과 Neuromeka SDK 3.4.2.2를 사용한다. 이동 우선 QP 기준점은 `pre-team-qp-import-20261206`(`818588e`)다.
+
+| 현장 원본 | SHA-256 | 사용 범위 |
+|---|---|---|
+| `capstone_teleop/qp_core.py` | `79d034e1818f07d6c340b3a5aa088ca5dea484384ae4f413326fce0247715a68` | Jacobian, 60 mm TCP, 관절 중앙 항, 관절 증분, 제약 해 계산 원본 |
+| `capstone_teleop/input_profile.py` | `fe942c86b8bf92e7f24b85acdc1cf88c142315f9f668568f48912dde32b68bb9` | Xbox 정규화 이후 가속·중립 처리 원본 |
+| `config/indy7.yaml` | `cf5fd1ee2879dfdcded75fa46d008d817bd7e73c1a16941ad329ca681ab64d38` | 제어·SDK 설정 원본. 수동 MoveJ에는 ACT의 기존 Home·P1·작업 시작 설정 사용 |
+| `capstone_teleop/qp_teleop.py` | `ee588f87178b3c191b8eaaf290328943820fa871c8a4f1dc20cf894c9945312e` | `joy_callback`, `joint_callback`, `control_loop`의 J6 버튼, ARM 원점, 누적 송신 처리 |
+
+30 Hz에서 초기 병진 단계는 1 mm/tick이고 View+LB/RB로 0.25 mm씩 0.25–5 mm/tick을 선택한다. 왼쪽 스틱은 XY, 트리거는 Z, 오른쪽 스틱 좌우는 yaw, D-pad는 roll/pitch, 일반 X/Y는 J6 조그다. 관절 속도는 45°/s, 소프트 마진은 15°, 회전·중앙·감쇠 가중치는 25/0.08/0.04다. SDK 평활 계수·차단주파수·오차 이득은 0.5/8/10이다. 새 호스트는 기록에 쓰는 evdev 표본을 팀의 SDL2·ROS joy 3.3.0 축 표현으로 변환한다. 운영체제의 입력 이벤트 시각과 실물 응답은 현장 확인 대상이다. [팀 설정](../../scripts/act/team_qp/indy7.yaml) · [관절 송신 연결](../../scripts/act/team_joint.py)
+
+팀 모션에서는 실측 관절을 명시적 ARM 후 원점으로 잡고, 활성 프레임마다 원점 기준 누적 상대 목표를 보낸다. ACK 뒤에만 다음 계산의 누적값을 갱신한다. HDF5의 `tele_abs_control_0`는 **원점 + SDK 송신 정밀도(float32)의 ACK된 상대 목표**에서 계산한 GA12 플랜지 FK다. `p_0`는 같은 수집 주기의 실측 TCP다. 첫 ACK 전에는 학습 행을 만들지 않는다. 이후 중립 행은 직전 Action과 ACK 시각을 참조하며 그 행의 송신·ACK 시각은 비워 둔다. RGB 두 대, HDF5 키와 공식 전처리는 기존 구현을 쓴다. 30 Hz 전용 Dataset을 사용한다. 기존 프리셋의 10/20프레임은 각각 약 0.33/0.67초이므로 이 시연으로 학습한 정책의 실행 주기도 30 Hz를 기준으로 한다.
+
+**실물 배포는 승인 대기 중이다.** 준비한 옵션은 저속 SDK 0.10/0.5의 `--team-qp low`와 현장 저속 검증 후 사용할 팀 원래 비율 0.8/1.0의 `--team-qp native`다. 현재 두 옵션 모두 장치를 열기 전에 종료한다. 기존 TCP 추종 감속·주기당 TCP 한계의 적용 여부, 원본이 지원하는 상대 모드 종료 절차, 최초 관절 ACK 전 그리퍼 권한은 운영자의 결정이 필요하다. 누적 상대 목표를 절대 위치 명령으로 재전송하면 안 된다. 실물 시험이나 정상 수집을 완료한 기록은 없다.
+
+원본 노드와 이식본에 같은 표본을 넣은 32주기 중 18개 송신 목표가 float64 누적값과 SDK float32 값에서 일치했고 14주기는 양쪽 모두 송신을 생략했다. 별도의 모의 SDK 시험에서 상대 명령 두 개와 중립 한 행이 30 Hz Recorder, HDF5, 데이터 검증, 공식 ACT 전처리를 통과했다. SDK 거절 시 정지·폐기도 확인했다. 이 시험의 첫 ACK 전 그리퍼 동작과 Menu 종료는 모의 처리했다. 기존 실측 자세에서 팀 관절 한도 안의 1.5° 증분으로 TCP 회전 1.082°가 나오는 예가 있다. 현재 28.65°/s의 30 Hz 주기당 제한은 0.955°이므로 동일한 관절 명령도 차단될 수 있다. [원본 목표 대조 시험](../../tests/test_act_team_joint.py) · [RGB·Action 검증](../../tests/test_act_control_boundary.py)
+
 ## 이동 우선 QP 시험과 데이터 수집
 
 ```bash

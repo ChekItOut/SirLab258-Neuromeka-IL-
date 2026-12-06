@@ -209,11 +209,20 @@ class XboxDevice(BaseDevice):
         self._gripper_edges = (False, False)
         self.last_sample_time = None
         self.input_observer = None
+        self.team_controller = None
         self.recorder_action = None
         self.enable_p1 = False
         self.enable_work_start = False
         self.tracking_limit = None
         self.reset()
+
+    def use_team_input(self, controller):
+        self.team_controller = controller
+        p = controller.parameters
+        self.SPEED_LEVELS = round(p["max_linear_step_mm"] / p["linear_step_delta_mm"])
+        self.speed_level = round(p["linear_step_mm"] / p["linear_step_delta_mm"])
+        self.max_pos_speed = p["max_linear_step_mm"] * p["control_hz"] / 1000.
+        self.max_rot_speed = p["angular_speed_rad_s"]
 
     def reset(self):
         # The official scheduler resets and reads again on the start edge.
@@ -344,6 +353,8 @@ class XboxDevice(BaseDevice):
 
     def _handle_buttons(self, sample):
         previous, self.last_sample = self.last_sample, sample
+        if self.team_controller is not None:
+            self.team_controller.observe_buttons(sample, self.motion_permitted)
         self._gripper_edges = (False, False)
         if previous is None:
             return
@@ -365,7 +376,13 @@ class XboxDevice(BaseDevice):
                 elif (self.enable_p1 and sample.x and not sample.y
                       and not (previous.view and previous.x)):
                     self._request = OperatorRequest.P1
-            if sample.lb != sample.rb:
+            if self.team_controller is not None:
+                # QPTeleop.joy_callback processes bumper rising edges in this order.
+                if sample.lb and not previous.lb:
+                    self.speed_level = max(1, self.speed_level - 1)
+                if sample.rb and not previous.rb:
+                    self.speed_level = min(self.SPEED_LEVELS, self.speed_level + 1)
+            elif sample.lb != sample.rb:
                 lower = sample.lb and not (previous.view and previous.lb)
                 higher = sample.rb and not (previous.view and previous.rb)
                 self.speed_level = max(1, min(self.SPEED_LEVELS, self.speed_level + int(higher) - int(lower)))
@@ -482,14 +499,16 @@ class XboxDevice(BaseDevice):
                 or action == ("stop" if self._active else "record"))
         edge = edge and not (sample.share or sample.view)
         self._record_down = bool(sample.record)
-        translation, rotation = self._motion(axes)
-        translating = bool(np.any(translation))
-        turning = bool(np.any(rotation))
-        self.motion_input_active = translating or turning
-        if self.input_observer is not None:
-            self.input_observer(sample, translation, rotation)
+        if self.team_controller is None or not self._active:
+            translation, rotation = self._motion(axes)
+            translating = bool(np.any(translation))
+            turning = bool(np.any(rotation))
+            self.motion_input_active = translating or turning
+            if self.input_observer is not None:
+                self.input_observer(sample, translation, rotation)
         if not self._active:
-            start = edge and not (np.any(translation) or np.any(rotation) or sample.grasp or sample.open)
+            wrist = self.team_controller is not None and (sample.x or sample.y)
+            start = edge and not (np.any(translation) or np.any(rotation) or sample.grasp or sample.open or wrist)
             if start:
                 self._start_pose = pose.copy()
             return self._output(pose.tolist(), button=start)
@@ -500,6 +519,10 @@ class XboxDevice(BaseDevice):
 
         if any(self._gripper_edges):
             self.gripper = int(self._gripper_edges[1])
+        if self.team_controller is not None:
+            # The Collector asks for a TCP-shaped buffer slot. The dispatcher
+            # fills its Action from the actual relative wire command after ACK.
+            return self._output(pose.tolist())
         self.rotation_rebased = turning and not self.rotation_requested and self.last_acked_rpy is not None
         self.rotation_requested = turning
         if self.rotation_rebased:

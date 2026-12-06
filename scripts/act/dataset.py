@@ -231,9 +231,19 @@ def validate(run):
 def _timing_report(episode, frames):
     host_keys = ("frame_host_s", "robot_observed_host_s", "arm_sent_host_s",
                  "arm_accepted_host_s", "gripper_done_host_s")
-    times = np.asarray([[frame[key] for key in host_keys] for frame in frames])
-    if not np.isfinite(times).all() or (np.diff(times, axis=1) < 0).any():
+    times = np.asarray([[frame[key] for key in host_keys] for frame in frames], dtype=float)
+    sent = np.array([frame["arm_sent_host_s"] is not None for frame in frames])
+    observations = times[:, [0, 1, 4]]
+    if (not np.isfinite(observations).all() or (np.diff(observations, axis=1) < 0).any()
+            or not np.isfinite(times[sent]).all() or (np.diff(times[sent], axis=1) < 0).any()):
         raise ValueError(f"{episode}: inconsistent host timestamps")
+    last_ack = None
+    for row, was_sent in zip(frames, sent):
+        if was_sent:
+            last_ack = row["arm_accepted_host_s"]
+        elif (row["arm_accepted_host_s"] is not None or last_ack is None
+              or row.get("action_source_ack_host_s") != last_ack or last_ack > row["frame_host_s"]):
+            raise ValueError(f"{episode}: held action must reference the preceding accepted command")
     frame_at, robot_at, arm_at, accepted_at, gripper_at = times.T
     periods = np.diff(frame_at)
     if (periods <= 0).any():
@@ -241,15 +251,18 @@ def _timing_report(episode, frames):
     fps = f"{1 / periods.mean():.2f} FPS" if len(periods) else "one frame, no FPS"
     print(f"{episode}: {len(frames)} frames, {fps}")
     _report("frame interval", periods)
-    _report("robot observation to arm send", arm_at - robot_at)
-    _report("arm RPC", accepted_at - arm_at)
+    if not sent.all():
+        print(f"  joint commands: {sent.sum()} accepted, {(~sent).sum()} frames holding a prior action")
+    _report("robot observation to arm send", (arm_at - robot_at)[sent])
+    _report("arm RPC", (accepted_at - arm_at)[sent])
     _report("robot observation to gripper call completion", gripper_at - robot_at)
     camera_times = []
     for name in CAMERAS:
         samples = [frame["camera"][name] for frame in frames]
         available = np.asarray([sample is not None for sample in samples])
         received = np.asarray([sample["received_host_s"] if sample else np.nan for sample in samples])
-        if not np.isfinite(received[available]).all() or (received[available] > arm_at[available]).any():
+        by = np.where(sent, arm_at, gripper_at)
+        if not np.isfinite(received[available]).all() or (received[available] > by[available]).any():
             raise ValueError(f"{episode}: invalid {name} receive time")
         camera_times.append(received)
         source_domains = sorted({sample["source_domain"] for sample in samples if sample is not None})
@@ -257,7 +270,7 @@ def _timing_report(episode, frames):
                       and a["source_domain"] == b["source_domain"] for a, b in zip(samples, samples[1:]))
         print(f"  {name}: metadata missing {len(frames) - available.sum()}, adjacent repeats {repeats}, "
               f"source clocks {source_domains}")
-        _report(f"{name} receive to arm send", (arm_at - received)[available])
+        _report(f"{name} receive to arm send", (arm_at - received)[available & sent])
         _report(f"{name} / robot host skew", np.abs(robot_at - received)[available])
     skew = np.abs(camera_times[0] - camera_times[1])
     _report("cam1 / cam2 host receive skew", skew[np.isfinite(skew)])
