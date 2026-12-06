@@ -88,7 +88,7 @@ class ReleaseTrace:
         self._input = sample, translation, rotation
 
     def record_send(self, sent_at, received_at, target, reply, *, teleop=None,
-                    requested_tcp=None, joint_target=None, solve_s=None):
+                    requested_tcp=None, joint_target=None, solve_s=None, ik_hold_reason=None):
         self._frame_count += 1
         if received_at is not None and str(reply.get("response", reply).get("code")) == "0":
             self._acked_count += 1
@@ -96,7 +96,7 @@ class ReleaseTrace:
         if joint_target is not None:
             # The Collector may reuse the requested pose after sending. Keep the exact attempt.
             joint = (np.array(requested_tcp, copy=True), np.array(joint_target, dtype=np.float32, copy=True),
-                     float(solve_s))
+                     float(solve_s), ik_hold_reason)
             target = np.array(target, copy=True)
         self._frames.append((self._episode, self._frame_count, self._observation, self._input,
                              sent_at, received_at, target, reply, teleop, joint))
@@ -151,7 +151,7 @@ class ReleaseTrace:
             "host_clock": self._clock_anchor,
             "end_host_clock": host_clock_anchor(),
             "scope": ("recording frames with a MoveTeleJ attempt; excludes Soft Stop"
-                      if any("target_joints_deg" in row for row in frames)
+                      if "joint_absolute" in (self._profile or {}) or any("target_joints_deg" in row for row in frames)
                       else "recording frames with a MoveTeleL attempt; excludes Soft Stop"),
             "profile": self._profile,
             "collection_attempts": list(self._attempts),
@@ -225,9 +225,11 @@ class ReleaseTrace:
                     "measured_step_mm": step_mm, "measured_step_deg": step_deg,
                 }
                 if joint is not None:
-                    requested_tcp, joint_target, solve_s = joint
+                    requested_tcp, joint_target, solve_s, hold_reason = joint
                     row.update(requested_tcp_mm_deg=requested_tcp.tolist(), target_joints_deg=joint_target.tolist(),
                                solve_s=solve_s, acked=success)
+                    if hold_reason is not None:
+                        row["ik_hold_reason"] = hold_reason
                 frames.append(row)
                 previous = row
                 if received_at is not None:

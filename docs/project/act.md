@@ -2,24 +2,32 @@
 
 Capstone ACT는 [공식 Neuromeka IL](https://github.com/neuromeka-robotics/neuromeka-il/tree/6d3e1bb9bfe7e4886f83141c443df39f7078fad0) `6d3e1bb9bfe7e4886f83141c443df39f7078fad0`의 Task Absolute 파이프라인을 사용합니다. Xbox는 SpaceMouse 입력 계약으로, Mark7은 공식 그리퍼 호출 계약으로 연동합니다. RGB Recorder는 RealSense 컬러 스트림만 엽니다. 기존 QP Teleop과 ROS Workspace는 Base용으로 유지합니다. 오프라인 검증과 운영자가 수행한 실물 검증 결과를 단계별로 기록합니다.
 
-## PC 관절 제어 개발 브랜치
-
-`redesign/pc-joint-teleop`에서 Xbox의 기존 XYZ·Roll·Pitch·Yaw를 절대 TCP 요청으로 사용합니다. 회전 입력이 없으면 이전에 지정한 방향을 유지합니다. 작업자가 손바닥을 위로 맞춘 뒤 병진하면 그 방향이 목표로 남고, 의도적으로 손을 기울이면 새로 지정한 기울기가 목표가 됩니다. Home과 P1의 저장된 관절값으로 계산한 베이스 수직의 TCP 성분은 각각 약 `[1.0000, −0.0089, 0.0001]`입니다. 이 계산으로 확인되는 것은 TCP +X가 위를 향한다는 점까지입니다. Mark7 손바닥 법선·손가락 축은 미확인입니다.
-
-PC는 저장된 GA12 MDH를 사용해 같은 관절 분기에서 요청 위치와 전체 회전을 함께 풉니다. 시작은 실측 관절, 그 뒤에는 직전 ACK 관절을 사용합니다. 유효한 해가 있으면 SDK Joint Absolute에 보낼 float32 관절각을 정하고, 그 FK를 요청과 동등한 Roll·Pitch·Yaw 표현 중 가까운 값으로 기록합니다. 한계 밖 자세에는 근사 자세를 송신하지 않습니다. J1 배분이나 손 방향을 자동으로 바꾸는 제어는 없습니다.
-
-장비 없이 기존 목표열과 지속 입력을 각각 비교할 수 있습니다. 첫 명령은 당시 송신한 절대 TCP를 재생합니다. 둘째 명령은 당시 측정한 병진 증가량을 매 프레임 직전 모의 FK에서 다시 적용합니다. 두 경우 모두 직전 관절 목표에 즉시 도달한다고 가정합니다.
+## PC 관절 제어 시험과 데이터 수집
 
 ```bash
-./scripts/bin/act replay-joint tmp/act/tracking-stall.9e0cttqb/trace.json
-./scripts/bin/act replay-joint tmp/act/tracking-stall.tb7d2q9m/trace.json --held-frames 270 347
+./scripts/bin/act record --gui --trial-joint
 ```
 
-공식 Collector 녹화 루프와 모의 SDK에서 Xbox 입력 → PC 변환 → `MoveTeleJ` → ACK → 두 RGB와 HDF5 저장 → 공식 ACT 전처리를 검증했습니다. `p_0`는 실측 TCP, `tele_abs_control_0`는 ACK된 관절 목표의 FK입니다. 요청 TCP·송신 관절·ACK·계산 시간은 Trace에 별도로 남습니다. 추론에서도 절대 TCP 요청을 같은 변환 함수에 전달할 수 있습니다. 실제 정책을 로봇에서 실행한 결과는 없습니다.
+이 옵션은 기존 `measured-translation-trial.json`의 속도 1단계, SDK 비율 0.10/0.5, 추종 제한, 정체 감지와 Home·P1 설정을 사용합니다. PC가 Xbox의 절대 TCP 요청을 현재 관절 분기에서 풀고 공식 SDK Joint Absolute로 보냅니다. 회전 입력이 없으면 사용자가 마지막으로 지정한 방향을 유지합니다. Home과 P1에서 계산한 TCP +X는 베이스 위쪽을 향하지만, Mark7의 손바닥·손가락 축은 미확인입니다. 최초 중립에서는 실측 관절을 유지하며 자동 수평 맞춤이나 분기 전환을 하지 않습니다.
 
-실물 `record --gui`는 기존 Task Absolute 경로를 사용합니다. 새 경로의 ARM 확인에서 Joint Absolute method 10을 선택하는 변경, 기존 이동량·정체 판정에 FK를 연결하는 변경, Soft Stop에서 마지막 ACK 관절을 재전송하는 변경은 승인 대기 중입니다. 현장용 Joint Absolute 프로필은 배포하지 않았습니다. 실제 추종, 손바닥 방향, 손잡이 정렬, 입력을 놓은 후 정지 거리 및 ARM 유지 여부는 실물 검증 항목입니다. [경로별 오프라인 결과](teleop-path-comparison.md#pc-관절-명령으로-기존-trace-재생)
+1. 운영자가 작업 공간과 정지 수단을 확인하고, GUI에서 시험용 Dataset을 선택합니다. 두 RGB 영상과 터미널의 `PC IK / Joint Absolute`를 확인합니다. 첫 시험은 기록과 같은 Indy7에서 두 출력값 `ref_frame`과 `tool_frame`이 각각 여섯 개의 0인 베이스·플랜지 설정으로 진행합니다. 좌표가 다르면 ARM 전에 시험을 중단합니다. 시작 자세를 자동으로 변경하지 않습니다.
+2. Xbox 중립에서 **Share → Menu**로 녹화를 시작합니다. 1단계로 빈 공간에서 짧은 병진·회전 및 입력 해제 후 정지를 확인합니다. 파지에 쓸 방향을 지정하고 병진할 때 실제 손이 그 방향을 유지하는지 확인합니다. 평소 경로에서 한 방향이 더 진행되지 않으면 중립 후 조금 전의 반대 방향으로 조작해 응답을 확인합니다. 시험을 위해 기존 정체 위치까지 밀 필요는 없습니다. 예상 밖의 움직임에는 기존 Share DISARM·폐기를 사용하고, 즉시 정지가 필요한 상황에서는 현장 비상정지 절차를 따릅니다.
+3. **Menu**로 종료하고 정지와 DISARM을 확인합니다. 이상이 있던 Episode는 **폐기**합니다. 정상인 짧은 Episode를 **저장**하고 `./scripts/bin/act dataset validate "$DATASET_ID"`로 프레임·카메라·타임스탬프를 확인합니다. 파지와 이탈을 포함한 작업이 정상이라면 같은 Recorder에서 해당 방식의 Dataset에 이어 수집합니다. 다음 Episode는 다시 Share로 명시적으로 ARM합니다.
 
-기존 실측 병진 경로의 현장 명령은 `./scripts/bin/act record --gui --limits scripts/act/measured-translation-trial.json`입니다. 소스 전체가 필요하면 녹화를 종료한 뒤 별도 작업 디렉터리에 `git worktree add --detach ../capstone_act-pre-redesign pre-teleop-redesign-20261206`으로 기준점을 열 수 있습니다. 태그는 실물 문제가 남은 개발 기준점 `c973268`을 가리킵니다. 해당 디렉터리에는 Git 제외 대상인 `.act_deploy/`, 가상환경 및 `tmp/act/`의 데이터·Trace·학습 결과가 복사되지 않습니다.
+**모드와 정지.** 기존 ARM·프레임·정상 종료 readback에 `op_state=17`, RAW `mode=10`, Joint Absolute `method=10`을 요구합니다. 기존 TCP 주기당 이동량·정체 판정에는 float32 송신 관절의 FK를 전달합니다. Menu 종료 시 공식 Soft Stop이 마지막 ACK 관절값을 약 0.2초간 `MoveTeleJ`로 반복하고 기존 StopTeleOp·Idle·빈 큐 확인으로 넘어갑니다. Share DISARM, 통신 장애와 Fault 정지 경로는 그대로입니다. [공식 Soft Stop](../../external/neuromeka-il/deploy/helper/controller_utils.py)
+
+**도달 불가능한 입력.** 현재 분기에서 전체 XYZ·방향을 만족하지 못한 프레임은 마지막 ACK 관절을 유지합니다. 송신 ACK 뒤 그 프레임의 병진·회전 증가량을 버리고 같은 녹화 중에 다음 Xbox 입력을 받습니다. 혼합 입력이 불가능하면 사용자가 다음 샘플에서 방향을 바꿀 수 있습니다. 해가 있던 명령을 보냈는데 실물이 멈춘 경우에는 기존 정체 판정이 적용됩니다. SDK 거절·통신 실패·모드 상실은 기존 정지·폐기 대상입니다.
+
+**기록.** 세션 시작 시 제어기의 MDH·관절 위치 한계를 한 번씩 읽습니다. 주기별 SDK 조회는 기존과 같습니다. HDF5의 `p_0`는 실측 TCP, `tele_abs_control_0`는 ACK된 관절 목표의 FK입니다. Episode 타이밍 파일에는 `action_source=fk_of_acked_move_tele_j`를 남깁니다. 세션 Trace에는 요청 TCP, 송신 관절값, FK, 응답, 계산 시간과 호스트의 보류 사유(`ik_hold_reason`)가 남습니다. 공식 ACT의 TCP Action과 두 RGB 전처리 규격은 같습니다. 향후 정책의 절대 TCP 출력도 같은 `JointTeleop.command` 변환을 사용할 수 있습니다. 실제 관절 속도는 저장한 Episode의 `qdot_0`에서 확인할 수 있습니다.
+
+```bash
+# TRACE에 세션 종료 시 표시된 경로를 지정해 ACK 명령과 실측 관절의 표본 변화율 비교
+./scripts/bin/act replay-joint "$TRACE"
+# 기존 실측 병진 + Task Absolute로 복구
+./scripts/bin/act record --gui --limits scripts/act/measured-translation-trial.json
+```
+
+새 시험 옵션이 없는 `./scripts/bin/act record --gui`는 기존 현장 운용 설정을 사용합니다. 재생 출력에서 `recorded_peak_command_deg_s`·`recorded_peak_feedback_deg_s`는 한 Episode의 송신·관측 시각 차분으로 구한 축별 표본 최대값입니다. `first_unsolved_frame`은 별도의 이상 추종 모델에서 원래 요청을 재생한 결과입니다. 재설계 이전 개발 기준점은 `pre-teleop-redesign-20261206`(`c973268`)입니다. [5.62° 관절 목표 변화와 기존 분기의 도달 한계](teleop-path-comparison.md#pc-관절-명령으로-기존-trace-재생)
 
 ## 현장 수집 시험 · 파지 방향을 유지하는 작업 시작 자세
 

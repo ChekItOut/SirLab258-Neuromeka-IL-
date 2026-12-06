@@ -118,5 +118,11 @@ class JointTeleopTests(unittest.TestCase):
         partial[5] -= .48164308 / 2
         result = self.ik.solve(seed, partial)
         np.testing.assert_allclose(self.ik.pose(result, partial), partial, atol=1e-5)
-        with self.assertRaises(ValueError):
+        from scripts.act.joint_teleop import NoContinuousIK
+
+        with self.assertRaises(NoContinuousIK):
             self.ik.solve(seed, goal)
+        for bad in (np.full(6, np.nan), [600.] * 6):
+            with self.assertRaises(ValueError) as raised:
+                self.ik.solve(bad, goal)
+            self.assertNotIsInstance(raised.exception, NoContinuousIK)

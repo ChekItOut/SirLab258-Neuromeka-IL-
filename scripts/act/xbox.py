@@ -227,6 +227,7 @@ class XboxDevice(BaseDevice):
         self.measured_translation_step_mm = 0. if self.translation_reference == "measured_tcp" else None
         self._record_down = None
         self._offset = np.zeros(6)
+        self._rotation_step = None
         self.last_error = None
         self.recording_finished = False
         self.transform.reset()
@@ -416,6 +417,29 @@ class XboxDevice(BaseDevice):
                                                  limits.rotation_start_deg, limits.rotation_full_deg)
         return translation_step, rotation_step
 
+    def reject_motion(self, acked_pose):
+        """Discard the unsent Xbox increment and resume from the ACKed TCP on the next sample."""
+        pose = np.asarray(acked_pose, dtype=float)
+        transform = self.transform
+        self.last_acked_xyz = pose[:3].copy()
+        self._translation_was_active = False
+        if self.translation_reference == "measured_tcp":
+            self.measured_translation_step_mm = 0.
+        self._offset[:3] = transform.init_device.pos / 1000.
+        transform.current_device.pos = transform.init_device.pos.copy()
+        transform.init_robot_end.pos = self.last_acked_xyz.copy()
+
+        # Keep the accumulated Euler chart and therefore the joystick axes after
+        # undoing this one delta (including offsets beyond ±90°). Anchor the
+        # resulting rotation to the FK of the acknowledged float32 joint goal.
+        if self._rotation_step is not None:
+            self._offset[3:] -= self._rotation_step
+            self._rotation_step = None
+        transform.current_device.rot = rpy_matrix(self._offset[3:])
+        frame = transform.R_RV
+        relative = frame @ transform.current_device.rot @ transform.init_device.rot.T @ frame.T
+        transform.init_robot_end.rot = relative.T @ rpy_matrix(np.deg2rad(pose[3:]))
+
     def _get_input(self, robot_pose):
         if self._replay_start:
             # Reuse the validated start sample. Upstream does not check validity
@@ -489,6 +513,7 @@ class XboxDevice(BaseDevice):
             self._translation_was_active = translating
         else:
             self._offset[:3] += translation_step
+        self._rotation_step = rotation_step
         self._offset[3:] += rotation_step
         self.transform.current_device.pos = self._offset[:3] * 1000
         self.transform.current_device.rot = rpy_matrix(self._offset[3:])

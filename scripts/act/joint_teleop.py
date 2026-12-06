@@ -1,6 +1,12 @@
 """Indy7 FK and continuous full-pose inverse kinematics for direct SDK joint commands."""
 
+from itertools import combinations
+
 import numpy as np
+
+
+class NoContinuousIK(ValueError):
+    """The requested TCP increment has no converged solution on this joint branch."""
 
 
 def _six(value):
@@ -27,7 +33,7 @@ def _rotvec(r):
     sine = np.linalg.norm(skew)
     angle = np.arctan2(sine, (np.trace(r)-1)/2)
     if angle > np.pi - 1e-5:
-        raise ValueError("Ambiguous local rotation")
+        raise NoContinuousIK("Ambiguous local rotation")
     return skew if sine < 1e-10 else skew * (angle/sine)
 
 
@@ -98,11 +104,37 @@ class Indy7Kinematics:
 class JointTeleop(Indy7Kinematics):
     """Follow absolute XYZ and SO(3) on the local inverse branch of an accepted joint pose."""
 
-    def command(self, seed_q_deg, requested_tcp_mm_deg):
-        """Return the float32 MoveTeleJ target and the corresponding absolute TCP action."""
-        joints = self.solve(seed_q_deg, requested_tcp_mm_deg)
-        wire = np.asarray(joints, dtype=np.float32).astype(float)
-        return wire, self.pose(wire, reference_tcp=requested_tcp_mm_deg)
+    def command(self, seed_q_deg, requested_tcp_mm_deg, *, step_error=None):
+        """Return wire-precision joints and their TCP action on the current branch.
+
+        A caller enforcing a TCP displacement budget supplies its existing step_error(pose)
+        check. Prefer the nearest encoding and, if needed, try only float32 neighbours
+        bracketing the same solved joint angles. No additional IK or SDK request is needed.
+        """
+        solution = self.solve(seed_q_deg, requested_tcp_mm_deg)
+        wire = np.asarray(solution, dtype=np.float32)
+        radians = np.deg2rad(wire.astype(float))
+        # A decimal controller limit can lie between adjacent float32 joint angles.
+        np.nextafter(wire, np.float32(np.inf), out=wire, where=radians < self.low)
+        np.nextafter(wire, np.float32(-np.inf), out=wire, where=radians > self.high)
+        q_wire = wire.astype(float)
+        pose = self.pose(q_wire, reference_tcp=requested_tcp_mm_deg)
+        error = step_error(pose) if step_error is not None else None
+        if not error:
+            return q_wire, pose
+        next_dir = np.where(solution > q_wire, np.inf, -np.inf).astype(np.float32)
+        adjacent = np.nextafter(wire, next_dir).astype(float)
+        radians = np.deg2rad(adjacent)
+        axes = np.flatnonzero((solution != q_wire) & (self.low <= radians) & (radians <= self.high))
+        for size in range(1, len(axes) + 1):
+            for axes_to_change in combinations(axes, size):
+                candidate = q_wire.copy()
+                indices = list(axes_to_change)
+                candidate[indices] = adjacent[indices]
+                pose = self.pose(candidate, reference_tcp=requested_tcp_mm_deg)
+                if not step_error(pose):
+                    return candidate, pose
+        raise NoContinuousIK(f"No in-budget MoveTeleJ encoding. {error}")
 
     def _segment(self, q, position, rotation, branch):
         # A Newton correction solves one small Cartesian continuation segment.
@@ -111,7 +143,7 @@ class JointTeleop(Indy7Kinematics):
             current, orient, jac = self._fk(q)
             error = np.r_[position - current, _rotvec(rotation @ orient.T)]
             if branch and np.linalg.slogdet(jac)[0] != branch:
-                raise ValueError("Full TCP pose leaves the current local IK branch")
+                raise NoContinuousIK("Full TCP pose leaves the current local IK branch")
             if np.max(np.abs(error)) < 1e-9:
                 return q
             u, singular, vh = np.linalg.svd(jac, full_matrices=False)
@@ -122,8 +154,8 @@ class JointTeleop(Indy7Kinematics):
             # pose. Keep iterates in the box; return only if the full FK closes.
             q = np.clip(q + delta / scale, self.low, self.high)
         if np.any((q == self.low) | (q == self.high)):
-            raise ValueError("Full TCP pose has no converged local IK solution inside controller joint limits")
-        raise ValueError("Full TCP pose has no converged local IK solution")
+            raise NoContinuousIK("Full TCP pose has no converged local IK solution inside controller joint limits")
+        raise NoContinuousIK("Full TCP pose has no converged local IK solution")
 
     def solve(self, seed_q_deg, requested_tcp_mm_deg):
         """Return all six joints in SDK degrees, or fail without issuing a partial command.

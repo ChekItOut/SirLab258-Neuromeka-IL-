@@ -152,9 +152,14 @@ def replay_joint_targets(trace_path, model_path, held_frames=None):
     from scripts.act.joint_teleop import JointTeleop
     from tools.diagnostics.release_trace import _pose_delta
 
-    calibration = json.loads(model_path.read_text())
-    arm = JointTeleop(calibration["get_kinematics_params"]["mdh"], calibration["get_safety_limits"])
     trace = json.loads(trace_path.read_text())
+    captured = trace["profile"].get("joint_model")
+    if model_path is None and captured is not None:
+        arm = JointTeleop(captured["mdh"], captured)
+    else:
+        model_path = model_path or Path(__file__).resolve().parents[2] / "tmp/act/ga12-investigation-kinematics.json"
+        calibration = json.loads(model_path.read_text())
+        arm = JointTeleop(calibration["get_kinematics_params"]["mdh"], calibration["get_safety_limits"])
     period = trace["profile"]["control_dt_s"]
     rows = trace["frames"]
     if held_frames:
@@ -176,6 +181,18 @@ def replay_joint_targets(trace_path, model_path, held_frames=None):
         path, errors, durations, intervals = [seed], [], [], []
         step_speeds, steps = [], []
         result = {"episode": episode, "input_frames": len(samples)}
+        # Summarize real Joint Absolute evidence separately from the ideal replay
+        # below, which ends at the first unsolved original request.
+        accepted = [row for row in samples if row.get("acked") and "target_joints_deg" in row]
+        if len(accepted) >= 2:
+            for label, values, clock in (("command", "target_joints_deg", "sent_at_s"),
+                                         ("feedback", "measured_joints_deg", "observation_at_s")):
+                times = np.diff([row[clock] for row in accepted])
+                steps_deg = np.diff([row[values] for row in accepted], axis=0)
+                usable = times > 0
+                if np.any(usable):
+                    speeds = steps_deg[usable] / times[usable, None]
+                    result[f"recorded_peak_{label}_deg_s"] = np.max(np.abs(speeds), axis=0).tolist()
         for row in samples:
             if str(row["sdk_code"]) != "0":
                 result["end_reason"] = f'Original SDK command unconfirmed at frame {row["frame"]}'
@@ -223,8 +240,7 @@ def main():
     if sys.argv[1:2] == ["replay-joint"]:
         replay = argparse.ArgumentParser(prog="act replay-joint", description=replay_joint_targets.__doc__)
         replay.add_argument("trace", type=Path)
-        replay.add_argument("--kinematics", type=Path, default=Path(__file__).resolve().parents[2] /
-                            "tmp/act/ga12-investigation-kinematics.json", help="saved controller MDH and joint bounds")
+        replay.add_argument("--kinematics", type=Path, help="override the recorded or historical controller model")
         replay.add_argument("--held-frames", type=int, nargs=2, metavar=("FIRST", "LAST"),
                             help="reapply measured-relative translation increments from the predicted TCP")
         args = replay.parse_args(sys.argv[2:])

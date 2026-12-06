@@ -185,33 +185,9 @@ def _ack(response, command, *, read=False):
     return response
 
 
-def record_joint_action(sdk, controller, collector, robot_id, requested_tcp, last_acked_q, *,
-                        vel_ratio, acc_ratio, release_trace=None):
-    """Resolve one buffered Recorder request and return the next seed only after MoveTeleJ ACK."""
-    seed = collector.traj[f"q_{robot_id}"][-1] if last_acked_q is None else last_acked_q
-    started_at = monotonic()
-    q_wire, applied_tcp = controller.command(seed, requested_tcp)
-    sent_at = monotonic()
-    reply = None
-    try:
-        reply = sdk.movetelej_abs(jpos=q_wire.tolist(), vel_ratio=vel_ratio, acc_ratio=acc_ratio)
-    finally:
-        if release_trace is not None:
-            received_at = monotonic() if reply is not None else None
-            release_trace.record_send(sent_at, received_at, applied_tcp, reply,
-                                      requested_tcp=requested_tcp, joint_target=q_wire, solve_s=sent_at - started_at)
-    _ack(reply, "MoveTeleJ")
-    # The official Collector appended the requested TCP before sending the arm command.
-    collector.traj[f"tele_abs_control_{robot_id}"][-1] = applied_tcp.copy()
-    xbox = collector.device[robot_id]
-    if xbox.translation_reference == "measured_tcp":
-        xbox.last_acked_xyz = applied_tcp[:3].copy()
-    return q_wire
-
-
 @contextmanager
 def guarded_xbox_scheduler(config, *, robot, xbox, mark7, limits, lock_path, camera=None, release_trace=None,
-                           recording_timing=None):
+                           recording_timing=None, joint_controller=None):
     """Own the foreground Collector and its devices for the duration of the context."""
     if limits.approved is not True:
         raise ValueError("Explicit approval of Task Absolute limits is required")
@@ -244,7 +220,7 @@ def guarded_xbox_scheduler(config, *, robot, xbox, mark7, limits, lock_path, cam
         scheduler = create_xbox_scheduler(
             config, robot=robot, xbox=xbox, mark7=mark7, camera=camera,
             scheduler_type=partial(_GuardedScheduler, xbox=xbox, limits=limits, release_trace=release_trace,
-                                   recording_timing=recording_timing),
+                                   recording_timing=recording_timing, joint_controller=joint_controller),
         )
         try:
             yield scheduler
@@ -255,9 +231,15 @@ def guarded_xbox_scheduler(config, *, robot, xbox, mark7, limits, lock_path, cam
 class _GuardedScheduler(DataCollectionScheduler):
     """Reuse the Collector loop and writer, own its lifecycle and SDK send boundary."""
 
-    def __init__(self, *, robot, xbox, limits, release_trace=None, recording_timing=None, **kwargs):
+    def __init__(self, *, robot, xbox, limits, release_trace=None, recording_timing=None, joint_controller=None,
+                 **kwargs):
         (arm,) = robot.values()
         self.xbox, self.limits = xbox, limits
+        self._joint_controller = joint_controller
+        self._method = (control_msgs.TELE_TASK_ABSOLUTE if joint_controller is None
+                        else control_msgs.TELE_JOINT_ABSOLUTE)
+        self._mode_name = "Task Absolute" if joint_controller is None else "Joint Absolute"
+        self._last_joint_target = None
         self._release_trace = release_trace
         self._stall_detector = None
         self._stall_evidence = None
@@ -359,7 +341,7 @@ class _GuardedScheduler(DataCollectionScheduler):
             raise RuntimeError("Idle with no motion, stopping or queued motion is required")
         return state
 
-    def _is_task_absolute(self, state=None, *, observation=None):
+    def _is_teleop_mode(self, state=None, *, observation=None):
         if observation is not None:
             observation.update(dict.fromkeys(("op_state", "op_state_ok", "mode", "mode_ok",
                                               "method", "method_ok", "drives_ok"), "skipped"))
@@ -374,8 +356,8 @@ class _GuardedScheduler(DataCollectionScheduler):
         if observation is not None:
             observation.update(mode=state.get("mode"), method=state.get("method"),
                                mode_ok=state.get("mode") == control_msgs.TELE_RAW,
-                               method_ok=state.get("method") == control_msgs.TELE_TASK_ABSOLUTE)
-        if state["mode"] != control_msgs.TELE_RAW or state["method"] != control_msgs.TELE_TASK_ABSOLUTE:
+                               method_ok=state.get("method") == self._method)
+        if state["mode"] != control_msgs.TELE_RAW or state["method"] != self._method:
             return False
         if observation is not None and self._connection_flag_optional:
             observation["drives_ok"] = False
@@ -426,7 +408,7 @@ class _GuardedScheduler(DataCollectionScheduler):
 
         def confirm_entry():
             nonlocal last_observation
-            verified = self._is_task_absolute(observation=observation)
+            verified = self._is_teleop_mode(observation=observation)
             if observation != last_observation:
                 last_observation = observation.copy()
                 self._teleop_event("collector_entry", **observation)
@@ -448,7 +430,7 @@ class _GuardedScheduler(DataCollectionScheduler):
                 return confirm_entry()
 
             self._wait(check_entry_again, min(_ENTRY_READBACK_S, self.limits.settle_s),
-                       f"Task Absolute mode lost before Collector entry: {observation}")
+                       f"{self._mode_name} mode lost before Collector entry: {observation}")
         print("ARM verified. Menu starts/ends an episode; Share stops and discards it.")
 
     def _arm(self):
@@ -489,7 +471,7 @@ class _GuardedScheduler(DataCollectionScheduler):
                 return False
             observation = {}
             try:
-                verified = self._is_task_absolute(observation=observation)
+                verified = self._is_teleop_mode(observation=observation)
             finally:
                 if observation != last_observation:
                     last_observation = observation
@@ -537,19 +519,20 @@ class _GuardedScheduler(DataCollectionScheduler):
                 require_neutral()
                 last_observation, retryable = None, True
                 self._owned_motion = "teleop"  # A timeout does not rule out controller acceptance.
-                self.robot[self.robot_ids[0]].start_teleop(mode="task_abs")
+                mode = "task_abs" if self._joint_controller is None else "joint_abs"
+                self.robot[self.robot_ids[0]].start_teleop(mode=mode)
                 readback_at = monotonic() + _ARM_READBACK_S
-                self._wait(observe_mode, self.limits.settle_s, "Task Absolute mode unconfirmed")
+                self._wait(observe_mode, self.limits.settle_s, f"{self._mode_name} mode unconfirmed")
                 if confirmed:
                     break
             if not confirmed:
-                raise TimeoutError("Task Absolute mode unconfirmed")
+                raise TimeoutError(f"{self._mode_name} mode unconfirmed")
             require_neutral()
             self._teleop_event("arm_confirmed", **last_observation)
             self.xbox.set_motion_permitted(True)
             self.phase = "armed"
             self.stop_confirmed = False
-            self._last_target = self._sent_at = None
+            self._last_target = self._last_joint_target = self._sent_at = None
             return True
         except BaseException as exc:
             failed_at = monotonic() if self._arm_request_at is not None else None
@@ -568,7 +551,7 @@ class _GuardedScheduler(DataCollectionScheduler):
 
     def start_teleop(self, method):
         self._check_interrupt()
-        if self.phase != "arming" or self.shutdown or method != control_msgs.TELE_TASK_ABSOLUTE:
+        if self.phase != "arming" or self.shutdown or method != self._method:
             raise RuntimeError("Unauthorized StartTeleOp")
         _LOG.warning("ARM StartTeleOp request mode=%d method=%d", control_msgs.TELE_RAW, method)
         self._arm_request_at = monotonic()
@@ -580,20 +563,71 @@ class _GuardedScheduler(DataCollectionScheduler):
                      (monotonic() - self._arm_request_at) * 1000, status.get("code"), status.get("msg"))
         _ack(reply, "StartTeleOp")
 
+    def _step_error(self, target, previous):
+        dt = self.robot_config.control_dt
+        linear = np.linalg.norm(target[:3] - previous[:3])
+        relative = rpy_matrix(np.deg2rad(previous[3:])).T @ rpy_matrix(np.deg2rad(target[3:]))
+        skew = (relative[2, 1] - relative[1, 2], relative[0, 2] - relative[2, 0],
+                relative[1, 0] - relative[0, 1])
+        angular = np.rad2deg(np.arctan2(np.linalg.norm(skew), np.trace(relative) - 1))
+        max_linear, max_angular = self.limits.linear_mm_s * dt, self.limits.angular_deg_s * dt
+        if linear > max_linear + 1e-8 or angular > max_angular + 1e-6:
+            elapsed = "first command" if self._sent_at is None else f"{monotonic() - self._sent_at:.6f} s"
+            return ("TCP target exceeds the approved per-period displacement "
+                    f"(linear {linear:.6f}/{max_linear:.6f} mm, angular {angular:.6f}/{max_angular:.6f} deg, "
+                    f"control_dt={dt:g} s, since last send={elapsed})")
+
+    def _joint_goal(self, requested_tcp, state, previous):
+        from .joint_teleop import NoContinuousIK
+
+        controller = self._joint_controller
+        seed = self._last_joint_target
+        if seed is None:
+            seed = state["q"]
+            if not self.xbox.motion_input_active:
+                # Menu starts on neutral. Hold the measured q exactly even where the
+                # controller TCP read and the PC FK differ by coordinate quantization.
+                requested_tcp = controller.pose(seed, reference_tcp=requested_tcp)
+        def step_error(pose):
+            return self._step_error(self.limits.pose(pose), previous)
+
+        try:
+            q_wire, applied_tcp = controller.command(seed, requested_tcp, step_error=step_error)
+        except NoContinuousIK as exc:
+            if self._last_joint_target is None:
+                raise
+            return self._last_joint_target, self._last_target, str(exc)
+        return q_wire, applied_tcp, None
+
     def movetelel_abs(self, tpos, vel_ratio, acc_ratio):
+        # The official Xbox/ACT source always supplies a TCP action in task_abs.
+        if self._soft_stopping and self._joint_controller is not None:
+            raise RuntimeError("Joint Absolute Soft Stop requires the last acknowledged joint target")
+        self._send_tcp(tpos)
+
+    def movetelej_abs(self, jpos, vel_ratio, acc_ratio):
+        # Only the official joint_abs Soft Stop calls this raw joint entry.
+        if (self._joint_controller is None or not self._soft_stopping
+                or not np.array_equal(jpos, self._last_joint_target)):
+            raise RuntimeError("Unauthorized Joint Absolute target")
+        self._send_tcp(self._last_target)
+
+    def _send_tcp(self, tpos):
         if (self.phase != "armed" or not self._collection_triggered or self.shutdown
                 or not self.xbox.motion_permitted or not (self.xbox.recording_active or self._soft_stopping)):
-            raise RuntimeError("Unauthorized Task Absolute target")
+            raise RuntimeError(f"Unauthorized {self._mode_name} target")
         dt = self.robot_config.control_dt
-        # Preserve the lower bound on send spacing used by the per-period displacement limits.
         if self._sent_at is not None and not self._soft_stopping:
             sleep(max(0.0, dt - (monotonic() - self._sent_at)))
-        target = self.limits.pose(tpos)
+        requested = self.limits.pose(tpos)
+        target = requested
+        q_wire = self._last_joint_target
+        solve_s = hold_reason = None
         trace_state = {} if (self._release_trace is not None and not self._soft_stopping
                              or self._stall_evidence is not None) else None
         if self._soft_stopping:
-            if not np.array_equal(target, self._last_target) or not self._is_task_absolute(observation=trace_state):
-                raise RuntimeError("Official Soft Stop requires the last acknowledged target in Task Absolute mode")
+            if not np.array_equal(target, self._last_target) or not self._is_teleop_mode(observation=trace_state):
+                raise RuntimeError(f"Official Soft Stop requires the last acknowledged target in {self._mode_name} mode")
             request = self.xbox.poll_operator()
             if self.xbox.last_error is not None:
                 raise RuntimeError(self.xbox.last_error)
@@ -601,52 +635,57 @@ class _GuardedScheduler(DataCollectionScheduler):
                 raise _OperatorDisarmed
         else:
             state = self._frame_state
-            if state is None or not self._is_task_absolute(state, observation=trace_state):
-                raise RuntimeError("Task Absolute mode was not confirmed for this frame")
+            if state is None or not self._is_teleop_mode(state, observation=trace_state):
+                raise RuntimeError(f"{self._mode_name} mode was not confirmed for this frame")
             previous = self._last_target
             if previous is None:
                 previous = self.limits.pose(self.get_robot_data()["p"])
-            linear = np.linalg.norm(target[:3] - previous[:3])
-            relative = rpy_matrix(np.deg2rad(previous[3:])).T @ rpy_matrix(np.deg2rad(target[3:]))
-            skew = (relative[2, 1] - relative[1, 2], relative[0, 2] - relative[2, 0],
-                    relative[1, 0] - relative[0, 1])
-            angular = np.rad2deg(np.arctan2(np.linalg.norm(skew), np.trace(relative) - 1))
-            max_linear, max_angular = self.limits.linear_mm_s * dt, self.limits.angular_deg_s * dt
-            if linear > max_linear + 1e-8 or angular > max_angular + 1e-6:
-                elapsed = "first command" if self._sent_at is None else f"{monotonic() - self._sent_at:.6f} s"
-                raise ValueError(
-                    "TCP target exceeds the approved per-period displacement "
-                    f"(linear {linear:.6f}/{max_linear:.6f} mm, angular {angular:.6f}/{max_angular:.6f} deg, "
-                    f"control_dt={dt:g} s, since last send={elapsed})"
-                )
+            if error := self._step_error(requested, previous):
+                raise ValueError(error)
+            if self._joint_controller is not None:
+                started = monotonic()
+                q_wire, target, hold_reason = self._joint_goal(requested, state, previous)
+                solve_s = monotonic() - started
         self._frame_state = None
         self._check_interrupt()
         if not self.xbox.sample_is_current() or self.shutdown:
             raise RuntimeError("Xbox sample expired before send or shutdown requested")
-        # Use this send's existing mode and drive checks, including the first Soft Stop resend.
+        command = "MoveTeleJ" if self._joint_controller is not None else "MoveTeleL"
         if self._stall_evidence is not None:
             self._teleop_event("tracking_stall", readback=trace_state, soft_stop=self._soft_stopping,
                                withheld_target_mm_deg=target.tolist(), **self._stall_evidence)
-            raise RuntimeError("Task Absolute tracking stall after acknowledged MoveTeleL commands")
-        self._sent_at = monotonic()
-        # Always send the validated, immutable official settings, including during Soft Stop.
+            raise RuntimeError(f"{self._mode_name} tracking stall after acknowledged {command} commands")
         reply = None
+        vel, acc = self._control["vel_scale"], self._control["acc_scale"]
+        self._sent_at = monotonic()
         try:
-            reply = self._sdk.movetelel_abs(tpos=target.tolist(), vel_ratio=self._control["vel_scale"],
-                                           acc_ratio=self._control["acc_scale"])
+            if self._joint_controller is None:
+                reply = self._sdk.movetelel_abs(tpos=target.tolist(), vel_ratio=vel, acc_ratio=acc)
+            else:
+                reply = self._sdk.movetelej_abs(jpos=q_wire.tolist(), vel_ratio=vel, acc_ratio=acc)
         finally:
             if not self._soft_stopping and (self._release_trace is not None or self._stall_detector is not None):
                 received_at = monotonic() if reply is not None else None
             if self._release_trace is not None and not self._soft_stopping:
-                self._release_trace.record_send(self._sent_at, received_at, target, reply, teleop=trace_state)
-        _ack(reply, "MoveTeleL")
-        if self._stall_detector is not None and not self._soft_stopping:
-            self._stall_detector.acknowledge(target, active=self.xbox.motion_input_active,
-                                             measured_step_mm=self.xbox.measured_translation_step_mm,
-                                             sent_at=self._sent_at, ack_at=received_at)
+                joint_trace = {} if q_wire is None else dict(requested_tcp=requested, joint_target=q_wire,
+                                                             solve_s=solve_s, ik_hold_reason=hold_reason)
+                self._release_trace.record_send(self._sent_at, received_at, target, reply,
+                                                teleop=trace_state, **joint_trace)
+        _ack(reply, command)
         self._last_target = target.copy()
+        if self._joint_controller is not None and not self._soft_stopping:
+            first_neutral = self._last_joint_target is None and not self.xbox.motion_input_active
+            self._last_joint_target = q_wire.copy()
+            # The official Collector buffered the original request just before tele_move.
+            self.data_collector.traj[f"tele_abs_control_{self.robot_ids[0]}"][-1] = self._last_target.copy()
+            if first_neutral or hold_reason is not None:
+                self.xbox.reject_motion(self._last_target)
         if self.xbox.translation_reference == "measured_tcp":
             self.xbox.last_acked_xyz = self._last_target[:3]
+        if self._stall_detector is not None and not self._soft_stopping:
+            self._stall_detector.acknowledge(target, active=self.xbox.motion_input_active and hold_reason is None,
+                                             measured_step_mm=self.xbox.measured_translation_step_mm,
+                                             sent_at=self._sent_at, ack_at=received_at)
         if self._recording_timing is not None and not self._soft_stopping:
             self._recording_timing.arm_action(self._sent_at)
 
@@ -664,6 +703,9 @@ class _GuardedScheduler(DataCollectionScheduler):
                 and not self.shutdown and self._last_target is not None):
             self._soft_stopping = True
             try:
+                if self._joint_controller is not None:
+                    last_action = {self.robot_ids[0]: self._last_joint_target.tolist()}
+                    mode = "joint_abs"
                 super().exec_soft_stop(last_action, control_period, mode)
             finally:
                 self._soft_stopping = False

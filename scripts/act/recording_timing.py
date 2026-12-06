@@ -111,9 +111,10 @@ class TimedCamera:
 
 
 class RecordingTiming:
-    def __init__(self, directory, cameras):
+    def __init__(self, directory, cameras, *, action_source=None):
         self.directory = directory
         self.cameras = cameras
+        self.action_source = action_source
         self.reset()
 
     def reset(self):
@@ -143,6 +144,8 @@ class RecordingTiming:
             raise ValueError(f"Episode {episode_id}: {len(self.rows)} timing rows for {frames} recorded frames")
         path = self.directory / f"{episode_id}.json"
         with path.open("x", encoding="utf-8") as output:
-            json.dump({"episode": episode_id, "clock": "host monotonic seconds", "frames": self.rows}, output,
-                      allow_nan=False)
+            metadata = {"episode": episode_id, "clock": "host monotonic seconds", "frames": self.rows}
+            if self.action_source is not None:
+                metadata["action_source"] = self.action_source
+            json.dump(metadata, output, allow_nan=False)
         print(f"Timing saved to {path}", flush=True)

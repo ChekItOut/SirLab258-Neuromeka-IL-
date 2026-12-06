@@ -16,6 +16,7 @@ from scripts.act.dataset import CAMERAS, DEFAULT_ROOT, TASK, Dataset, create_dat
 ROOT = Path(__file__).resolve().parents[2]
 OPERATION_PROFILE = ROOT / ".act_deploy/operation.json"
 WORK_START_TRIAL = ROOT / "scripts/act/work-start-trial.json"
+MEASURED_TRANSLATION_PROFILE = ROOT / "scripts/act/measured-translation-trial.json"
 # Only this pair of poses was compared against the bare-arm meshes for commissioning.
 _REVIEWED_HOME = (0.005221, 40.003174, -129.99664, 90.00087, 0.000435, 90.507)
 _REVIEWED_WORK_START = (43.849361, 22.962401, -137.340755, 66.737001, 48.938397, 123.705194)
@@ -81,12 +82,32 @@ def collection_config(run):
     return config
 
 
+def _read_joint_model(sdk, rpc_s, profile):
+    """Read active geometry and joint bounds once, before the trial starts."""
+    from scripts.act.joint_teleop import JointTeleop
+    from scripts.act.task_absolute import _DeadlineStub
+
+    config = sdk.config
+    sdk.config = _DeadlineStub(config, rpc_s)
+    try:
+        mdh = sdk.get_kinematics_params()["mdh"]
+        limits = sdk.get_safety_limits()
+    finally:
+        sdk.config = config
+    model = JointTeleop(mdh, limits)
+    profile["joint_model"] = {"mdh": mdh, "joint_lower_limits": limits["joint_lower_limits"],
+                              "joint_upper_limits": limits["joint_upper_limits"]}
+    return model
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     motion = parser.add_mutually_exclusive_group()
     motion.add_argument("--limits", type=Path, help="approved operation JSON (default: .act_deploy/operation.json)")
     motion.add_argument("--trial-work-start-movej", choices=("from-home", "to-home"),
                         help="authorize one direction for this session at MoveJ 5/5; request motion on the Xbox")
+    motion.add_argument("--trial-joint", action="store_true",
+                        help="use measured TCP input and PC IK with SDK Joint Absolute for this session")
     parser.add_argument("--ip", help="override devices.ip in the operation JSON")
     parser.add_argument("--xbox", help="override devices.xbox in the operation JSON")
     parser.add_argument("--share-code", type=int, help="override devices.share_code in the operation JSON")
@@ -113,6 +134,8 @@ def main():
 
     # Official episode plots are files, independent of the Tk operator view.
     os.environ["MPLBACKEND"] = "Agg"
+    if args.trial_joint:
+        args.limits = MEASURED_TRANSLATION_PROFILE
     try:
         args.limits, spec, limits = load_record_profile(args.limits, args.trial_work_start_movej)
     except (OSError, TypeError, KeyError, ValueError) as exc:
@@ -227,22 +250,25 @@ def _record(args, run, spec, limits, dataset, writer, gui):
     config = collection_config(run)
     with ExitStack() as devices:
         trace = None
+        profile = {}
         clean_exit = False
-        if args.release_trace is not None or limits.detect_tracking_stall or args.trial_work_start_movej:
+        if args.release_trace is not None or limits.detect_tracking_stall or args.trial_work_start_movej or args.trial_joint:
             from tools.diagnostics.release_trace import ReleaseTrace, trial_trace_path
 
             trace_path = args.release_trace or trial_trace_path()
-            trace = ReleaseTrace(profile={
+            profile = {
                 "path": str(args.limits.resolve()), "control_dt_s": config.robot_config.control_dt,
                 "translation_reference": spec["xbox"].get("translation_reference", "previous_target"),
-                "task_absolute": {"vel_ratio": limits.vel_ratio, "acc_ratio": limits.acc_ratio},
+                ("joint_absolute" if args.trial_joint else "task_absolute"): {
+                    "vel_ratio": limits.vel_ratio, "acc_ratio": limits.acc_ratio},
                 "tracking_limit": spec["limits"].get("tracking_limit"),
                 "detect_tracking_stall": limits.detect_tracking_stall,
                 **({"arm_start": spec["limits"]["arm_start"]} if limits.arm_start is not None else {}),
                 **({"trial_work_start_movej": args.trial_work_start_movej} if args.trial_work_start_movej else {}),
                 "movej": (None if limits.home is None else
                           {"vel_ratio": limits.home.vel_ratio, "acc_ratio": limits.home.acc_ratio}),
-            })
+            }
+            trace = ReleaseTrace(profile=profile)
 
             def save_trace(exc_type, exc, traceback):
                 _save_record_trace(trace, trace_path, args.trial_work_start_movej, spec, clean_exit and exc_type is None)
@@ -272,11 +298,19 @@ def _record(args, run, spec, limits, dataset, writer, gui):
         if gui is not None and gui.pending_signal is not None:
             return 0
         robot = Robot(robot_ip=args.ip, gripper_config=None)
-        timing = RecordingTiming(run / "timing", cameras)
+        joint_controller = _read_joint_model(robot.robot_client, limits.rpc_s, profile) if args.trial_joint else None
+        timing = RecordingTiming(run / "timing", cameras,
+                                 action_source="fk_of_acked_move_tele_j" if args.trial_joint else None)
         lock = ROOT / ".act_deploy/task_absolute.lock"
         with guarded_xbox_scheduler(config, robot=robot, xbox=xbox, mark7=mark7, limits=limits,
                                     lock_path=lock, camera=cameras, recording_timing=timing,
-                                    release_trace=trace) as session:
+                                    release_trace=trace, joint_controller=joint_controller) as session:
+            if args.trial_joint:
+                state = session.latest_robot_state
+                frames = {key: state.get(key) for key in ("ref_frame", "tool_frame")}
+                profile["startup_frames"] = frames
+                print(f"PC IK trial uses base / flange. Controller ref_frame={frames['ref_frame']}, "
+                      f"tool_frame={frames['tool_frame']}.", flush=True)
             if dataset is not None and not session.select_dataset(dataset):
                 raise RuntimeError("Could not attach the selected Dataset to the Collector")
             read_gui_key = None
@@ -288,7 +322,8 @@ def _record(args, run, spec, limits, dataset, writer, gui):
                 xbox.recorder_action = lambda: gui.take_button(timing.rows)
                 read_gui_key = lambda: _gui_key(gui, session, writer, args.dataset_root)
                 pending_signal = lambda: gui.pending_signal
-            print(f"Motion profile: {args.limits.resolve()} (Task Absolute SDK vel_ratio={limits.vel_ratio:g}, "
+            backend = "PC IK / Joint Absolute" if args.trial_joint else "Task Absolute"
+            print(f"Motion profile: {args.limits.resolve()} ({backend} SDK vel_ratio={limits.vel_ratio:g}, "
                   f"acc_ratio={limits.acc_ratio:g})\n"
                   f"DISARM on entry. Output: {run}. Share = ARM/DISARM; Menu = record/stop; s/e = save/discard.",
                   flush=True)

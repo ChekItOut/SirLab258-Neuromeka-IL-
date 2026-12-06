@@ -146,11 +146,24 @@ class TaskAbsoluteTests(unittest.TestCase):
     def stop_mocks(self):
         self.viz.stop()
 
-    def open_session(self, *, release_trace=None):
+    def open_session(self, *, release_trace=None, joint_controller=None):
         return self.task.guarded_xbox_scheduler(self.config, robot=self.robot, xbox=self.xbox,
                                                mark7=self.gripper, limits=self.limits,
                                                lock_path=self.tmp / "test.lock", camera={"wrist": self.camera},
-                                               release_trace=release_trace)
+                                               release_trace=release_trace, joint_controller=joint_controller)
+
+    def joint_fixture(self, *, j4=120.):
+        from scripts.act.joint_teleop import JointTeleop
+        from test_act_ik_precheck import MODEL, LIMITS
+
+        model = JointTeleop(MODEL, LIMITS)
+        self.rpc.joints = [-10.71, -20.91, -120.74, j4, -52.4, 9.43]
+        self.rpc.tcp = model.pose(self.rpc.joints).tolist()
+        self.rpc.method = control_msgs.TELE_JOINT_ABSOLUTE
+        xyz = np.array(self.rpc.tcp[:3])
+        self.limits = replace(self.limits, tcp_min_mm=tuple(xyz - 10), tcp_max_mm=tuple(xyz + 10), vel_ratio=.1)
+        self.xbox.translation_reference = "measured_tcp"
+        return model
 
     def arm(self, scheduler, *, axes=NEUTRAL):
         scheduler.poll_operator()
@@ -667,7 +680,7 @@ class TaskAbsoluteTests(unittest.TestCase):
         self.assertEqual(event["target_excursion_mm"], 0.)
         self.assertEqual(event["min_measured_translation_step_mm"], .5)
 
-    def check_tracking_stall_stops_episode(self):
+    def check_tracking_stall_stops_episode(self, joint_controller=None):
         from scripts.act.recording_timing import RecordingTiming
         from tools.diagnostics.release_trace import ReleaseTrace
 
@@ -686,7 +699,7 @@ class TaskAbsoluteTests(unittest.TestCase):
         with self.task.guarded_xbox_scheduler(
                 self.config, robot=self.robot, xbox=self.xbox, mark7=self.gripper, limits=self.limits,
                 lock_path=self.tmp / "test.lock", camera={"wrist": self.camera}, release_trace=trace,
-                recording_timing=timing) as scheduler:
+                recording_timing=timing, joint_controller=joint_controller) as scheduler:
             self.arm(scheduler)
             active = XboxSample(1., (0, -1, 0, 0, 0, 0, 0))
             with patch.object(self.task, "monotonic", clock.time), patch.object(self.task, "sleep", advance), \
@@ -700,7 +713,8 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.expect_unsaved(scheduler)
             self.assertEqual(timing.rows, [])
             names = [name for name, _, _ in self.rpc.calls]
-            moves = [i for i, name in enumerate(names) if name == "MoveTeleL"]
+            method = "MoveTeleL" if joint_controller is None else "MoveTeleJ"
+            moves = [i for i, name in enumerate(names) if name == method]
             for i, j in zip(moves, moves[1:]):
                 self.assertEqual(names[i+1:j], ["GetControlData", "GetTeleOpState", "GetServoData"])
             self.assertEqual(names[moves[-1]+1:], ["GetControlData", "GetTeleOpState", "GetServoData",
@@ -718,7 +732,7 @@ class TaskAbsoluteTests(unittest.TestCase):
         self.assertTrue(event["translation"])
         self.assertTrue(event["readback"]["method_ok"])
         self.assertGreaterEqual(event["window_end_s"] - event["window_start_s"], 1.5)
-        self.assertEqual(event["measured_tcp_mm_deg"], POSE)
+        np.testing.assert_allclose(event["measured_tcp_mm_deg"], self.rpc.tcp, atol=4e-5, rtol=0)
         self.assertEqual(event["ack_at_s"], report["frames"][-1]["response_at_s"])
         self.assertEqual(event["last_acked_target_mm_deg"], report["frames"][-1]["target_tcp_mm_deg"])
         return event
@@ -1671,66 +1685,57 @@ class TaskAbsoluteTests(unittest.TestCase):
 
     def test_joint_sdk_ack_fk_roundtrips_through_rgb_hdf5_and_act_preprocessing(self):
         from scripts.act.collect import collection_config
-        from scripts.act.dataset import CAMERAS, TASK
-        from scripts.act.integration import create_xbox_scheduler
-        from scripts.act.joint_teleop import JointTeleop
-        from test_act_ik_precheck import MODEL, LIMITS
+        from scripts.act.dataset import CAMERAS, TASK, validate
+        from scripts.act.recording_timing import RecordingTiming
         from tools.diagnostics.release_trace import ReleaseTrace
 
-        model = JointTeleop(MODEL, LIMITS)
-        self.rpc.joints = [-10.71, -20.91, -120.74, 120., -52.4, 9.43]
-        self.rpc.tcp = model.pose(self.rpc.joints).tolist()
-        self.xbox.translation_reference = "measured_tcp"
-        self.xbox.max_target_step_mm = self.xbox.max_pos_speed * 1000. * self.xbox.control_dt
-        self.rpc.sdk.rtde = self.task._DeadlineStub(self.rpc.sdk.rtde, self.limits.rpc_s)
-        self.rpc.sdk.control = self.task._DeadlineStub(self.rpc.sdk.control, self.limits.rpc_s)
+        model = self.joint_fixture()
         cameras = {
             name: Mock(_thread_running=True, get_all=Mock(return_value={
                 "rgb": np.full((480, 640, 3), index, np.uint8), "intrinsics": np.eye(3),
             })) for index, name in enumerate(CAMERAS, start=1)
         }
         train = self.tmp / "train"
-        session = create_xbox_scheduler(collection_config(train), robot=self.robot, xbox=self.xbox,
-                                        mark7=self.gripper, camera=cameras)
-        collector = session.data_collector
-        self.source.read.side_effect = [
-            XboxSample(1., NEUTRAL), XboxSample(1., NEUTRAL, record=True),
-            XboxSample(1., (0., -1., 0., 0., 0., 0., 0.), grasp=True), XboxSample(1., NEUTRAL, record=True)]
+        for camera in cameras.values():
+            camera.last_read = None
+        timing = RecordingTiming(train / "timing", cameras, action_source="fk_of_acked_move_tele_j")
+        timing.directory.mkdir(parents=True)
         trace = ReleaseTrace()
-        trace.begin_episode()
-
-        last_acked_q = None
-
-        def dispatch(action, **settings):
-            nonlocal last_acked_q
-            observed_at = self.task.monotonic()
-            q, measured = (collector.traj[k][-1] for k in ("q_0", "p_0"))
-            trace.observe_frame(observed_at, observed_at, measured, q)
-            last_acked_q = self.task.record_joint_action(
-                self.rpc.sdk, model, collector, 0, action[0], last_acked_q,
-                vel_ratio=settings["vel_scale"][0], acc_ratio=settings["acc_scale"][0], release_trace=trace)
-
-        # Exercise the real Collector frame loop. Lifecycle hooks are outside this recording-contract test.
-        self.xbox.set_motion_permitted(True)
-        session._collection_triggered = True
-        with patch.multiple(session, exec_start_movement=Mock(), exec_soft_stop=Mock(), exec_finish_movement=Mock()), \
-                patch.object(session.robot_cluster, "tele_move", side_effect=dispatch):
-            session._collection_fn()
+        with self.task.guarded_xbox_scheduler(
+                collection_config(train), robot=self.robot, xbox=self.xbox, mark7=self.gripper, limits=self.limits,
+                lock_path=self.tmp / "test.lock", camera=cameras, joint_controller=model, release_trace=trace,
+                recording_timing=timing) as session:
+            self.arm(session)
+            self.assertEqual(session.phase, "armed", session.error)
+            with self.assertRaises(RuntimeError):
+                self.robot.tele_move(self.rpc.joints, mode="joint_abs")
+            self.assertTrue(self.episode(session, XboxSample(1., (0., -1., 0., 0., 0., 0., 0.), grasp=True),
+                                         XboxSample(1., NEUTRAL, record=True)), session.error)
+            self.assertEqual(session.phase, "disarmed")
+            self.assertTrue(session.stop_confirmed)
+            self.assertEqual(session.data_collector.traj_len, 2)
+            self.assertTrue(session.key("s"), session.error)
         trace_rows = trace.save(self.tmp / "trace.json")["frames"]
+        self.assertEqual(len(trace_rows), 2)
+        start, = [req for name, req, _ in self.rpc.calls if name == "StartTeleOp"]
+        self.assertEqual((start.mode, start.method), (control_msgs.TELE_RAW, control_msgs.TELE_JOINT_ABSOLUTE))
         wire = [(request, deadline) for name, request, deadline in self.rpc.calls if name == "MoveTeleJ"]
-        self.assertEqual(collector.traj_len, len(wire))
-        self.assertEqual(len(wire), 2)
+        self.assertGreater(len(wire), len(trace_rows))
+        self.assertNotIn("MoveTeleL", self.rpc.sent)
+        self.assertTrue(all(request == wire[1][0] for request, _ in wire[2:]))  # Exact Soft Stop resend.
         self.assertGreater(self.transport.write.call_count, 0)
-        np.testing.assert_array_equal(last_acked_q, wire[-1][0].jpos)
         expected = []
-        for (request, deadline), frame in zip(wire, trace_rows, strict=True):
+        for (request, deadline), frame in zip(wire[:2], trace_rows, strict=True):
             self.assertEqual((request.method, deadline), (control_msgs.TELE_JOINT_ABSOLUTE, self.limits.rpc_s))
+            self.assertAlmostEqual(request.vel_ratio, self.limits.vel_ratio)
+            self.assertAlmostEqual(request.acc_ratio, self.limits.acc_ratio)
+            self.assertEqual(frame["teleop_readback"]["method"], control_msgs.TELE_JOINT_ABSOLUTE)
             self.assertTrue(frame["acked"])
             np.testing.assert_array_equal(frame["target_joints_deg"], request.jpos)
             expected.append(model.pose(request.jpos, reference_tcp=frame["requested_tcp_mm_deg"]))
         expected = np.array(expected, dtype=np.float32)
-        np.testing.assert_array_equal(self.xbox.last_acked_xyz.astype(np.float32), expected[-1, :3])
-        collector.save_data_buffer()
+        self.assertEqual(len(validate(train)), 1)
+        self.assertEqual(json.loads((train / "timing/0.json").read_text())["action_source"], "fk_of_acked_move_tele_j")
         with h5py.File(train / "data" / TASK / "0.h5") as raw:
             sample = {key: value[:] for key, value in raw.items()}
         np.testing.assert_array_equal(sample["tele_abs_control_0"], expected)
@@ -1752,13 +1757,109 @@ class TaskAbsoluteTests(unittest.TestCase):
         for index, name in enumerate(CAMERAS, start=1):
             self.assertTrue((processed[f"observation.images.rgb.{name}"] == index).all())
 
-        requested = np.array(self.rpc.tcp)
-        collector.update_data_buffer(tele_abs_control_0=requested)
-        self.rpc.fail["MoveTeleJ"] = lambda: common_msgs.Response(code=3)
-        with self.assertRaisesRegex(RuntimeError, "MoveTeleJ rejected or unconfirmed"):
-            self.task.record_joint_action(self.rpc.sdk, model, collector, 0, requested, last_acked_q,
-                                          vel_ratio=.1, acc_ratio=.5)
-        self.assertIs(collector.traj["tele_abs_control_0"][-1], requested)
+    def test_joint_acknowledged_stationary_tracking_uses_existing_stall_fault(self):
+        event = self.check_tracking_stall_stops_episode(joint_controller=self.joint_fixture())
+        self.assertEqual(event["readback"]["method"], control_msgs.TELE_JOINT_ABSOLUTE)
+
+    def test_joint_full_speed_step_survives_wire_rounding_at_work_start(self):
+        from tools.diagnostics.release_trace import ReleaseTrace
+
+        model = self.joint_fixture()
+        self.rpc.joints = [43.85224533, 22.96246910, -137.34217834, 66.73754120, 48.93903351, 123.70583344]
+        self.rpc.tcp = model.pose(self.rpc.joints).tolist()
+        xyz = np.array(self.rpc.tcp[:3])
+        self.limits = replace(self.limits, tcp_min_mm=tuple(xyz - 20), tcp_max_mm=tuple(xyz + 20), linear_mm_s=200)
+        self.xbox.max_pos_speed = .2
+        self.xbox.speed_level = 10
+        trace = ReleaseTrace()
+        with self.open_session(joint_controller=model, release_trace=trace) as session:
+            self.arm(session)
+            self.assertTrue(self.episode(session, XboxSample(1., (0., 0., 1., 0., 0., 0., 0.)),
+                                         XboxSample(1., NEUTRAL, record=True)), session.error)
+        start, moving = trace.save(self.tmp / "joint-at-limit.json")["frames"]
+        delta = np.subtract(moving["target_tcp_mm_deg"][:3], start["target_tcp_mm_deg"][:3])
+        self.assertGreater(delta[2], 9.99)
+        self.assertLessEqual(np.linalg.norm(delta), 10. + 1e-8)
+
+    def test_joint_neutral_remains_at_measured_q_after_first_ack(self):
+        model = self.joint_fixture()
+        self.rpc.tcp[0] += .25
+        self.rpc.tcp[3] += .08
+        seed = np.asarray(self.rpc.joints, dtype=np.float32)
+        with self.open_session(joint_controller=model) as session:
+            self.arm(session)
+            self.assertTrue(self.episode(session, XboxSample(1., NEUTRAL), XboxSample(1., NEUTRAL),
+                                         XboxSample(1., NEUTRAL, record=True)), session.error)
+            self.assertEqual(session.data_collector.traj_len, 3)
+        commands = [req for name, req, _ in self.rpc.calls if name == "MoveTeleJ"]
+        self.assertGreaterEqual(len(commands), 3)
+        for req in commands:
+            np.testing.assert_array_equal(req.jpos, seed)
+
+    def test_joint_unreachable_holds_until_neutral_and_inward_without_drift(self):
+        from tools.diagnostics.release_trace import ReleaseTrace
+
+        # On this fixture +X needs J4 above its upper bound, while -X has a continuous solution.
+        model = self.joint_fixture(j4=174.999)
+        self.limits = replace(self.limits, detect_tracking_stall=True)
+        trace = ReleaseTrace()
+        outward = XboxSample(1., (0., -1., 0., 0., 0., 0., 0.))
+        inward = XboxSample(1., (0., 1., 0., 0., 0., 0., 0.))
+        with self.open_session(release_trace=trace, joint_controller=model) as session:
+            self.arm(session)
+            self.assertTrue(self.episode(session, *([outward] * 35), XboxSample(1., NEUTRAL), inward,
+                                         XboxSample(1., NEUTRAL, record=True)), session.error)
+            self.assertTrue(session.stop_confirmed)
+            self.assertTrue(session.key("e"))
+            self.expect_unsaved(session)
+        rows = trace.save(self.tmp / "joint-hold.json")["frames"]
+        first, holds, released, recovery = rows[0], rows[1:-2], rows[-2], rows[-1]
+        self.assertEqual(len(holds), 35)  # Duration exceeds the normal stall window.
+        for row in holds:
+            self.assertTrue(row["acked"])
+            self.assertTrue(row["ik_hold_reason"])
+            self.assertEqual(row["target_joints_deg"], first["target_joints_deg"])
+            np.testing.assert_allclose(row["requested_tcp_mm_deg"][:3],
+                                       np.add(first["target_tcp_mm_deg"][:3], [.5, 0, 0]), atol=1e-4, rtol=0)
+        np.testing.assert_allclose(released["target_tcp_mm_deg"], first["target_tcp_mm_deg"], atol=1e-4, rtol=0)
+        np.testing.assert_allclose(recovery["target_tcp_mm_deg"][:3],
+                                   np.add(first["target_tcp_mm_deg"][:3], [-.5, 0, 0]), atol=1e-4, rtol=0)
+        self.assertLess(recovery["target_joints_deg"][3], first["target_joints_deg"][3])
+
+    def test_joint_mode_loss_blocks_next_command_and_discards(self):
+        model = self.joint_fixture()
+
+        def ack_then_change_method():
+            self.rpc.method = control_msgs.TELE_TASK_ABSOLUTE
+            return common_msgs.Response(code=0)
+
+        self.rpc.fail["MoveTeleJ"] = ack_then_change_method
+        with self.open_session(joint_controller=model) as session:
+            self.arm(session)
+            self.assertFalse(self.episode(session, XboxSample(1., (0., -1., 0., 0., 0., 0., 0.))))
+            self.assertEqual(session.phase, "fault")
+            self.assertTrue(session.stop_confirmed)
+            self.assertEqual(self.rpc.sent, ["StopTeleOp", "StartTeleOp", "MoveTeleJ", "StopTeleOp"])
+            self.expect_unsaved(session)
+
+    def test_joint_rejected_command_is_traced_and_episode_discarded(self):
+        from tools.diagnostics.release_trace import ReleaseTrace
+
+        trace = ReleaseTrace()
+        model = self.joint_fixture()
+        self.rpc.fail["MoveTeleJ"] = lambda: common_msgs.Response(code=39, msg="rejected")
+        with self.open_session(release_trace=trace, joint_controller=model) as session:
+            self.arm(session)
+            self.assertFalse(self.episode(session, XboxSample(1., NEUTRAL)))
+            self.assertEqual(session.phase, "fault")
+            self.assertTrue(session.stop_confirmed)
+            self.assertIn("39", session.error)
+            self.assertEqual(self.rpc.sent, ["StopTeleOp", "StartTeleOp", "MoveTeleJ", "StopTeleOp"])
+            self.transport.write.assert_not_called()
+            self.expect_unsaved(session)
+        frame, = trace.save(self.tmp / "joint-rejected.json")["frames"]
+        self.assertFalse(frame["acked"])
+        self.assertIsNotNone(frame["response_at_s"])
 
     def test_release_trace_reports_relative_rotation_motion_and_truncation(self):
         from tools.diagnostics.release_trace import ReleaseTrace

@@ -92,6 +92,29 @@ class XboxTests(unittest.TestCase):
         self.start()
         self.assertEqual(self.poll(pose=measured)["control"], POSE)
 
+    def test_rejected_joint_increment_restores_acked_pose_and_allows_next_input(self):
+        self.xbox.translation_reference = "measured_tcp"
+        self.xbox.tracking_limit = TrackingLimit(15, 35, 3, 10)
+        self.start()
+        # Previously ACKed nonzero tilt. Distinguish float32 FK and the prior Xbox request.
+        first = self.poll((0, 0, 0, 0, 0, 1, 0))["control"]
+        ack = np.array(first) + [.00003, 0., 0., 0., 0., .00002]
+        observed = ack + [-2., .1, .1, .1, .1, -.05]
+        for _ in range(4):
+            rejected = self.poll((0, -1, 0, 0, -1, 0, 1), pose=observed)["control"]
+            self.assertGreater(rejected[0], ack[0])
+            self.assertGreater(rejected[4], ack[4])
+            self.xbox.reject_motion(ack)
+            self.assertEqual(self.xbox.measured_translation_step_mm, 0.)
+            np.testing.assert_array_equal(self.xbox.last_acked_xyz, ack[:3])
+        # Releasing a rejected translation must not follow late noisy observation.
+        np.testing.assert_allclose(self.poll(pose=observed)["control"], ack, atol=1e-7)
+        reverse = self.poll((0, 1, 0, 0, 0, 0, 0), pose=ack)["control"]
+        self.assertLess(reverse[0], ack[0])
+        np.testing.assert_allclose(reverse[3:], ack[3:], atol=1e-7)
+        self.assertTrue(self.xbox.recording_active)
+        self.assertTrue(self.xbox.motion_permitted)
+
     def test_6_individual_axes_and_trigger_signs(self):
         cases = [(1, -1, 0, 5), (0, -1, 1, 5), (2, 1, 2, 5), (3, 1, 2, -5),
                  (5, 1, 3, np.rad2deg(0.025)), (6, 1, 4, np.rad2deg(0.025)),
