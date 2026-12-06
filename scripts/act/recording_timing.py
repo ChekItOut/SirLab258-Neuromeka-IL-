@@ -123,6 +123,7 @@ class RecordingTiming:
         self.rows = []
         self.frame = None
         self._last_ack_at = None
+        self._initial_action_ack_at = None
 
     def begin_frame(self):
         self.frame = {"frame_host_s": monotonic()}
@@ -140,8 +141,10 @@ class RecordingTiming:
         )
         self.rows.append(self.frame)
 
-    def hold_action(self):
+    def hold_action(self, *, accepted_at=None):
         """A recorded observation may reuse a previously ACKed relative target."""
+        if not self.rows and accepted_at is not None:
+            self._initial_action_ack_at = self._last_ack_at = accepted_at
         if self._last_ack_at is not None:
             self.frame.update(
                 arm_sent_host_s=None, arm_accepted_host_s=None, action_source_ack_host_s=self._last_ack_at,
@@ -159,6 +162,8 @@ class RecordingTiming:
         path = self.directory / f"{episode_id}.json"
         with path.open("x", encoding="utf-8") as output:
             metadata = {"episode": episode_id, "clock": "host monotonic seconds", "frames": self.rows}
+            if self._initial_action_ack_at is not None:
+                metadata["initial_action_ack_host_s"] = self._initial_action_ack_at
             if self.action_source is not None:
                 metadata["action_source"] = self.action_source
             if self.joint_solver is not None:

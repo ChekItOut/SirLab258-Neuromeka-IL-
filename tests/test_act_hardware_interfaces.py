@@ -1,4 +1,5 @@
 import ast
+from collections import deque
 from copy import deepcopy
 import importlib
 from pathlib import Path
@@ -25,7 +26,7 @@ EVDEV_CODES = (
     "ABS_X", "ABS_Y", "ABS_Z", "ABS_RZ", "ABS_RX", "ABS_HAT0X", "ABS_HAT0Y",
     "BTN_START", "BTN_SOUTH", "BTN_EAST", "KEY_RECORD", "BTN_SELECT", "BTN_Y", "BTN_TL", "BTN_TR",
     "BTN_X",
-    "EV_ABS", "EV_KEY",
+    "EV_ABS", "EV_KEY", "EV_SYN", "SYN_DROPPED",
 )
 
 
@@ -445,6 +446,84 @@ class XboxTests(unittest.TestCase):
         last = self.poll(axes)["control"]
         self.assertAlmostEqual(last[0] - first[0], 10.0)
         self.assertAlmostEqual(last[5] - first[5], np.rad2deg(0.025), places=5)
+
+    def test_operational_team_speed_and_retired_view_chords(self):
+        from scripts.act.team_joint import TeamJointTeleop
+
+        team = TeamJointTeleop()
+        self.xbox.use_team_input(team, operational=True)
+        team.reset(team.parameters["capstone_home_joint_deg"])
+        hz = team.parameters["control_hz"]
+        self.poll()
+        self.assertEqual(self.xbox.team_step_mm * hz, 100.)
+        self.assertEqual(self.xbox.translation_speed * 1000, 100.)
+        self.poll(view=True, rb=True)
+        self.poll(view=True, rb=True)
+        self.assertEqual(self.xbox.team_step_mm * hz, 107.5)
+        self.poll(view=True, lb=True)
+        self.assertEqual(self.xbox.team_step_mm * hz, 100.)
+
+        for button in ("x", "grasp"):
+            with self.subTest(button=button):
+                self.poll()
+                for view in (True, False):  # Release View first while holding X or A.
+                    self.poll(view=view, **{button: True})
+                    self.assertIsNone(self.xbox.take_operator_request())
+                    self.assertIsNone(team.prepare(self.xbox.last_sample, self.xbox.team_step_mm))
+                    self.assertFalse(self.xbox.gripper_input_edge)
+                    self.assertEqual(self.xbox.gripper, 1)
+
+        self.poll()
+        self.xbox.set_recording_active(True)
+        self.assertTrue(self.poll(record=True, grasp=True)["button"])
+        self.assertEqual(self.xbox.gripper, 1)
+
+    def test_short_share_press_during_home_survives_evdev_snapshot_and_handoff(self):
+        from scripts.act.team_joint import TeamJointTeleop
+
+        codes = SimpleNamespace(**{name: index for index, name in enumerate(EVDEV_CODES)})
+        events, held = deque(), set()
+        device = Mock()
+        device.absinfo.side_effect = lambda axis: SimpleNamespace(
+            min=0, max=100, value=0 if axis in (codes.ABS_Z, codes.ABS_RZ) else 50)
+        device.read_one.side_effect = lambda: events.popleft() if events else None
+
+        def snapshot():
+            # Like Linux EVIOCGKEY, copying the state consumes queued EV_KEY events.
+            remaining = [event for event in events if event.type != codes.EV_KEY]
+            events.clear()
+            events.extend(remaining)
+            return list(held)
+
+        def key(code, down):
+            events.append(SimpleNamespace(type=codes.EV_KEY, code=code, value=int(down)))
+            (held.add if down else held.discard)(code)
+
+        device.active_keys.side_effect = snapshot
+        xbox = xbox_for(EvdevXbox(device, codes, clock=lambda: 1.))
+        xbox.use_team_input(TeamJointTeleop(), operational=True)
+        dropped = SimpleNamespace(type=codes.EV_SYN, code=codes.SYN_DROPPED, value=0)
+        events.append(dropped)  # from before this session
+        key(codes.KEY_RECORD, True)
+        key(codes.KEY_RECORD, False)
+        self.assertTrue(xbox.check_neutral(interrupt_only=True))
+        self.assertIsNone(xbox.take_operator_request())
+        xbox.get_input(robot_pose=POSE)
+        key(codes.BTN_SELECT, True)
+        key(codes.BTN_Y, True)
+        xbox.get_input(robot_pose=POSE)
+        self.assertIs(xbox.take_operator_request(), OperatorRequest.HOME)
+        key(codes.KEY_RECORD, True)
+        key(codes.KEY_RECORD, False)  # complete press during a synchronous StopTeleOp
+        with xbox.watch_home_stop():
+            self.assertIs(xbox.poll_interruption(), OperatorRequest.DISARM)
+        key(codes.KEY_RECORD, True)
+        key(codes.KEY_RECORD, False)  # arriving between Home and the next auto-ARM poll
+        xbox.check_neutral(interrupt_only=True)
+        self.assertIs(xbox.take_operator_request(), OperatorRequest.DISARM)
+        events.append(dropped)
+        self.assertFalse(xbox.check_neutral(interrupt_only=True))
+        self.assertIn("dropped events", xbox.last_error)
 
 
 class RecorderCameraTests(unittest.TestCase):

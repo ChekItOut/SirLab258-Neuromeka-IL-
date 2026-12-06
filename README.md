@@ -1,5 +1,13 @@
 # Capstone
 
+Indy7 ACT 데이터 수집은 프로젝트 루트에서 아래 명령으로 시작합니다. 기본 제어기는 팀 QP native이며, GUI에서 Dataset을 선택한 뒤 Xbox로 텔레오프하고 Home에서 녹화를 시작합니다. [Recorder 조작과 현장 확인](docs/project/act.md)
+
+```bash
+./scripts/bin/act record --gui
+```
+
+## ROS 2 Base
+
 Indy7, Mark7, Xbox QP Teleop, 상태 GUI, D435 두 대를 운용하는 독립 ROS 2 제어 Base입니다. Indy7 드라이버, Mark7, 카메라는 Xbox Teleop과 별도로 사용할 수 있습니다. ACT·VLA 등 상위 실험은 이 Base의 복제본에서 별도로 구성합니다.
 
 지원 환경은 Ubuntu 24.04, ROS 2 Jazzy, Python 3.12입니다. 시스템 전제 조건을 준비한 뒤 새 Bash에서 실행합니다.

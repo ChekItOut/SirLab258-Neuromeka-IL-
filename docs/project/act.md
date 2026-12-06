@@ -1,8 +1,32 @@
 # Neuromeka ACT 환경과 검증
 
-Capstone ACT는 [공식 Neuromeka IL](https://github.com/neuromeka-robotics/neuromeka-il/tree/6d3e1bb9bfe7e4886f83141c443df39f7078fad0) `6d3e1bb9bfe7e4886f83141c443df39f7078fad0`의 Task Absolute 파이프라인을 사용합니다. Xbox는 SpaceMouse 입력 계약으로, Mark7은 공식 그리퍼 호출 계약으로 연동합니다. RGB Recorder는 RealSense 컬러 스트림만 엽니다. 기존 QP Teleop과 ROS Workspace는 Base용으로 유지합니다. 오프라인 검증과 운영자가 수행한 실물 검증 결과를 단계별로 기록합니다.
+## 기본 Recorder · 팀 QP native
 
-## 팀 QP 이식 · SDK Joint Relative
+```bash
+./scripts/bin/act record --gui
+```
+
+두 RGB 카메라와 Xbox·Mark7 초기화가 끝나고 30 Hz용 Dataset을 선택하면 입력 중립, 로봇 Idle·정지, TeleOp 모드 확인을 거쳐 자동 ARM한다. ARM 상태에서는 녹화 전에도 팔과 그리퍼를 조작할 수 있다. 초기 병진 입력은 **100 mm/s**다. 30 Hz에서 스틱을 끝까지 밀었을 때 목표 증가량은 평활 가속을 거쳐 프레임당 100/30 mm에 도달한다. 실측 TCP 속도는 경로와 제어기 추종에 따라 달라진다. SDK는 Joint Relative, 속도·가속 비율은 **0.8/1.0**이다. 팀 원본의 속도 연동식에 따라 초기 최대 회전 입력은 0.2 rad/s다. [Xbox 입력](../../scripts/act/xbox.py) · [운영 설정](../../scripts/act/team-operation.json)
+
+| Xbox | 기본 동작 |
+|---|---|
+| 왼쪽 스틱 / 트리거 | XY / Z 병진 |
+| 오른쪽 스틱 좌우 / D-pad / 일반 X·Y | yaw / roll·pitch / J6 조그 |
+| View+LB / View+RB | 입력 속도 7.5 mm/s씩 감소 / 증가. 범위 7.5–150 mm/s |
+| A / B | Mark7 파지 / 개방 |
+| View+Y | TeleOp 정지·DISARM 확인 후 기존 Home으로 MoveJ |
+| View+X / View+A | 할당 없음 |
+| Menu / Share | 녹화 요청·종료 / 명시적 ARM·DISARM |
+
+1. 녹화 전에도 자유롭게 이동할 수 있다. Mark7에는 실제 개폐 센서가 없으므로 프로그램을 새로 열면 첫 시연에 맞는 그리퍼 상태를 A 또는 B로 한 번 지정한다. 기본 명령 상태는 개방이다.
+2. **Menu** 또는 GUI **녹화**는 그 주기의 실측 여섯 관절이 모두 기존 Home의 ±0.5° 이내면 녹화를 요청한다. 밖에서는 “Home Position으로 이동한 후 녹화를 시작하세요. (View+Y)”가 표시되고 텔레오프를 계속할 수 있다. View+Y로 도착하면 중립에서 자동 ARM한다. 녹화는 다시 Menu로 요청한다.
+3. 같은 ARM에서 이미 ACK된 관절 목표가 있으면 시작 프레임부터 그 목표의 FK를 기록할 수 있다. 아직 관절 ACK가 없다면 GUI에 **첫 관절 ACK 대기**가 표시된다. 실제 접근 입력으로 **녹화 중**이 표시된 뒤 학습할 파지·개방을 수행한다. 중립에서는 직전 Action을 유지하며 그리퍼 전환도 기록한다.
+4. 다시 **Menu**를 누르면 StopTeleOp 후 Idle·정지·빈 큐를 확인하고 저장·폐기를 기다린다. GUI 또는 터미널 `s/e`로 결정한다. 정상 처리 후에는 중립에서 자동 ARM한다. **Share**로 명시적으로 DISARM하면 이후 Home을 다녀와도 수동 Share ARM이 필요하다. 통신 장애·Fault에서는 재ARM하지 않는다. 녹화 중 View+Y를 누르면 현재 미저장 시연을 폐기하고 정지 후 Home을 요청한다.
+5. 첫 현장 확인은 여유를 확인한 기존 경로에서 진행한다. 중립 자동 ARM 시 정지 상태, 녹화 전 좌우 이동과 그리퍼, View+Y 도착·정지 및 16/5 속도를 확인한다. Home에서 짧은 Episode를 저장하고 `./scripts/bin/act dataset validate "$DATASET_ID"`를 통과하면 같은 세션으로 이어 수집한다. `--team-qp low`는 텔레오프 SDK만 0.10/0.5로 바꾸며 Home은 같은 16/5를 쓴다.
+
+**Home 설정 근거.** 기존 목표 관절과 도착 허용 오차를 유지하고 MoveJ 비율을 5/5에서 **16/5**로 올렸다. SDK 3.4.2.2의 MoveJ 속도·가속 비율 범위는 각각 0–100이다. 5/5 Home 두 건의 실측 최고 TCP 속도는 29.05·27.45 mm/s였다. 과거 P1 시험의 8/5는 44.25 mm/s, 12/5는 68.88 mm/s였고 경로가 달랐다. 16/5 Home의 실측 속도와 제동 거리는 현장에서 확인한다. Home 중 일반 조작은 소비하고 Share 중단, GUI 종료·Ctrl+C와 제조사 보호는 유지한다. 과거 작업 시작 자세에서 Home으로 직접 이탈하는 미승인 경로의 기존 잠금도 유지한다. [실측 Trace](../../tmp/act/tracking-stall.9e0cttqb/trace.json) · [SDK MoveJ](https://github.com/neuromeka-robotics/neuromeka-package/blob/develop/python/neuromeka/indydcp3_channels/_control.py)
+
+## 팀 QP 원본과 ACT 데이터 계약
 
 이식 기준은 `/home/sirlab2/sirlab258`의 설치된 ROS 패키지가 가리키는 현장 작업 트리다. Git HEAD는 `aaff5549a72b857ea24633dac4a5c7bb2eb55624`이고 아래의 미커밋 변경을 포함한다. 배포 환경은 기존 NumPy·PyYAML과 Neuromeka SDK 3.4.2.2를 사용한다. 이동 우선 QP 기준점은 `pre-team-qp-import-20261206`(`818588e`)다.
 
@@ -10,32 +34,18 @@ Capstone ACT는 [공식 Neuromeka IL](https://github.com/neuromeka-robotics/neur
 |---|---|---|
 | `capstone_teleop/qp_core.py` | `79d034e1818f07d6c340b3a5aa088ca5dea484384ae4f413326fce0247715a68` | Jacobian, 60 mm TCP, 관절 중앙 항, 관절 증분, 제약 해 계산 원본 |
 | `capstone_teleop/input_profile.py` | `fe942c86b8bf92e7f24b85acdc1cf88c142315f9f668568f48912dde32b68bb9` | Xbox 정규화 이후 가속·중립 처리 원본 |
-| `config/indy7.yaml` | `cf5fd1ee2879dfdcded75fa46d008d817bd7e73c1a16941ad329ca681ab64d38` | 제어·SDK 설정 원본. 수동 MoveJ에는 ACT의 기존 Home·P1·작업 시작 설정 사용 |
+| `config/indy7.yaml` | `cf5fd1ee2879dfdcded75fa46d008d817bd7e73c1a16941ad329ca681ab64d38` | 제어·SDK 설정 원본. 운영 Home MoveJ 비율은 ACT 프로필에서 지정 |
 | `capstone_teleop/qp_teleop.py` | `ee588f87178b3c191b8eaaf290328943820fa871c8a4f1dc20cf894c9945312e` | `joy_callback`, `joint_callback`, `control_loop`의 J6 버튼, ARM 원점, 누적 송신 처리 |
 
-30 Hz에서 초기 병진 단계는 1 mm/tick이고 View+LB/RB로 0.25 mm씩 0.25–5 mm/tick을 선택한다. 왼쪽 스틱은 XY, 트리거는 Z, 오른쪽 스틱 좌우는 yaw, D-pad는 roll/pitch, 일반 X/Y는 J6 조그다. 관절 속도는 45°/s, 소프트 마진은 15°, 회전·중앙·감쇠 가중치는 25/0.08/0.04다. SDK 평활 계수·차단주파수·오차 이득은 0.5/8/10이다. 새 호스트는 기록에 쓰는 evdev 표본을 팀의 SDL2·ROS joy 3.3.0 축 표현으로 변환한다. 운영체제의 입력 이벤트 시각과 실물 응답은 현장 확인 대상이다. [팀 설정](../../scripts/act/team_qp/indy7.yaml) · [관절 송신 연결](../../scripts/act/team_joint.py)
+팀 원본의 초기 병진은 1 mm/tick이며, 이식 후 운영 초깃값은 100/30 mm/tick이다. 왼쪽 스틱은 XY, 트리거는 Z, 오른쪽 스틱 좌우는 yaw, D-pad는 roll/pitch, 일반 X/Y는 J6 조그다. 관절 속도는 45°/s, 소프트 마진은 15°, 회전·중앙·감쇠 가중치는 25/0.08/0.04다. SDK 평활 계수·차단주파수·오차 이득은 0.5/8/10이다. 새 호스트는 기록에 쓰는 evdev 표본을 팀의 SDL2·ROS joy 3.3.0 축 표현으로 변환한다. 운영체제의 입력 이벤트 시각과 실물 응답은 현장 확인 대상이다. [팀 설정](../../scripts/act/team_qp/indy7.yaml) · [관절 송신 연결](../../scripts/act/team_joint.py)
 
-팀 모션에서는 실측 관절을 명시적 ARM 후 원점으로 잡고, 활성 프레임마다 원점 기준 누적 상대 목표를 보낸다. ACK 뒤에만 다음 계산의 누적값을 갱신한다. HDF5의 `tele_abs_control_0`는 **원점 + SDK 송신 정밀도(float32)의 ACK된 상대 목표**에서 계산한 GA12 플랜지 FK다. `p_0`는 같은 수집 주기의 실측 TCP다. 첫 ACK 전에는 학습 행을 만들지 않는다. 이후 중립 행은 직전 Action과 ACK 시각을 참조하며 그 행의 송신·ACK 시각은 비워 둔다. RGB 두 대, HDF5 키와 공식 전처리는 기존 구현을 쓴다. 30 Hz 전용 Dataset을 사용한다. 기존 프리셋의 10/20프레임은 각각 약 0.33/0.67초이므로 이 시연으로 학습한 정책의 실행 주기도 30 Hz를 기준으로 한다.
+팀 모션에서는 확인된 ARM 직후의 실측 관절을 원점으로 잡고, 활성 프레임마다 원점 기준 누적 상대 목표를 보낸다. ACK 뒤에만 다음 계산의 누적값을 갱신한다. HDF5의 `tele_abs_control_0`는 **원점 + SDK 송신 정밀도(float32)의 ACK된 상대 목표**에서 계산한 GA12 플랜지 FK다. `p_0`는 같은 수집 주기의 실측 TCP다. 첫 ACK 전에는 학습 행을 만들지 않는다. 이후 중립 행은 직전 Action과 ACK 시각을 참조하며 그 행의 송신·ACK 시각은 비워 둔다. RGB 두 대, HDF5 키와 공식 전처리는 기존 구현을 쓴다. 30 Hz 전용 Dataset을 사용한다. 기존 프리셋의 10/20프레임은 각각 약 0.33/0.67초이므로 이 시연으로 학습한 정책의 실행 주기도 30 Hz를 기준으로 한다.
 
-**저속 현장 시험**은 다음 명령으로 시작한다. SDK 비율은 `0.10/0.5`이며 팀 QP 주기와 Xbox 입력 설정은 원본과 같다.
+중립에서 시작한 첫 학습 행이 녹화 전 ACK를 사용하면 타이밍 파일의 `initial_action_ack_host_s`와 첫 행의 `action_source_ack_host_s`에 실제 ACK 시각이 남는다. 실측 TCP는 `p_0`, 그리퍼의 이진 명령은 `gripper_command_0`에 기록한다. GUI·RGB·공식 HDF5 키 및 공식 전처리·학습 규격은 동일하다. [공식 Neuromeka IL](https://github.com/neuromeka-robotics/neuromeka-il/tree/6d3e1bb9bfe7e4886f83141c443df39f7078fad0) · [Recorder 검증](../../tests/test_act_control_boundary.py)
 
-```bash
-./scripts/bin/act record --gui --team-qp low
-```
+모의 SDK 검증에서 Home의 한 관절이 0.51° 벗어나면 녹화만 거절하고 병진 송신은 계속됐다. 0.49°에서는 녹화 전 ACK의 FK와 이후 파지가 공식 HDF5에 기록됐다. 같은 Xbox 표본에 대해 녹화 전환을 거친 관절 송신값과 원본 QP를 연속 실행한 값이 일치했다. Home 중 Share와 보호정지, 저장 중 Share로 자동 ARM을 취소하는 경계도 오프라인에서 확인했다. [운영 흐름 검증](../../tests/test_act_control_boundary.py) · [Xbox 입력 검증](../../tests/test_act_hardware_interfaces.py)
 
-1. 팀 QP용 30 Hz Dataset을 선택하고 두 RGB 미리보기를 확인한다. Xbox 중립에서 **Share**로 ARM한 뒤 **Menu**를 누른다. GUI의 **첫 관절 ACK 대기** 동안 A(파지)와 B(개방)는 준비 조작이다. Menu만 누르면 팔과 그리퍼는 그대로 있다. 이때 실제 전송한 그리퍼 변경은 콘솔과 Trace의 `gripper_before_first_joint_ack`에 남고 학습 시연은 아직 시작되지 않는다.
-2. 처음에 파지를 가르칠 때는 그리퍼를 연 상태로 실제 접근 동작부터 시작한다. 첫 관절 명령이 ACK되면 그 프레임의 그리퍼 상태와 TCP Action이 함께 기록되고 GUI가 **녹화 중**으로 바뀐다. 그때 A를 눌러야 열린 상태에서 파지로 바뀌는 전환이 시연에 남는다. 개방을 가르칠 때는 반대로 한다. 이후에는 팔이 중립이어도 그리퍼 전환이 기록된다.
-3. 짧은 시연에서 좌우 이동과 입력 해제를 확인한다. **Menu**로 멈추고 DISARM과 정지를 확인한 뒤 정상 Episode만 저장한다. 첫 ACK 없이 끝내면 저장할 Episode가 없다. **Share**로 중단한 시연은 폐기된다. `./scripts/bin/act dataset validate "$DATASET_ID"`로 첫 저장을 확인한다.
-
-저속에서 조작성과 정지를 확인한 뒤 **팀 원래 SDK 비율 `0.8/1.0`**은 아래 명령으로 시험한다. 해당 설정에서도 짧은 시연을 확인한 후 같은 GUI에서 이어 수집한다. Home·P1 및 Home에서 요청하는 View+A 작업 시작 자세 이동은 두 명령에서 동일하다.
-
-```bash
-./scripts/bin/act record --gui --team-qp native
-```
-
-팀 경로에서는 원래 QP 관절 제약과 입력 평활을 사용한다. 기존 절대 TCP 경로의 추종 감속과 프레임당 TCP 이동량 제한은 팀 경로에서 제외했다. Menu 종료는 추가 관절 목표 송신 없이 SDK StopTeleOp, Idle·정지·빈 큐 확인 순서로 처리한다. 정지 실패 시 기존 CAT2 및 Fault·폐기 절차가 적용된다. 기존 정체 감지와 제조사 보호 기능도 유지한다.
-
-원본 노드와 이식본에 같은 표본을 넣은 기존 32주기 대조에서 18개 송신 목표의 누적값과 SDK float32 값이 일치했고 14주기는 양쪽 모두 송신을 생략했다. 모의 SDK와 Mark7 전송을 사용한 Recorder 시험에서 첫 ACK 전 파지, 첫 ACK 이후 중립 개방, RGB HDF5 및 공식 ACT 전처리를 확인했다. 그리퍼만 조작한 시연의 빈 종료, 상대 명령 거절 시 폐기와 StopTeleOp 실패 시 CAT2도 확인했다. 실물에서의 좌우 조작성·잔여 이동과 실측 기록 주기는 현장 검증 대상이다. [원본 목표 대조 시험](../../tests/test_act_team_joint.py) · [Recorder 검증](../../tests/test_act_control_boundary.py)
+현장 조작성을 확인한 변경 전 커밋은 `60c1624`, 태그는 `team-qp-field-baseline`이다. 아래 시험 절차와 측정값은 각 실험 프로필의 기록이다. 현재 운영 명령과 키맵은 문서 상단을 따른다.
 
 ## 이동 우선 QP 시험과 데이터 수집
 
@@ -736,7 +746,7 @@ find "$RUN/data/capstone_act_rgb" "$RUN/timing" -maxdepth 1 -type f | sort
 
 위 순서의 합격 기준은 `0.h5`와 `0.json`만 남고 데이터 검증을 통과하는 것입니다. 공식 최소 구현 후보, RPC·주기 최적화, Depth 및 카메라 FPS 개선은 이 검증에서 보류합니다. ARM 실패는 기존 상태 로그를 보존하며 재발 빈도에 따라 공식 전환 절차를 별도로 검토합니다.
 
-### Home과 P1
+### 이전 Task Absolute 프로필의 Home과 P1
 
 View+Y와 키보드 `1`은 기존 Home, View+X는 P1을 요청합니다. P1 관절값(deg)은
 `[-44.0722, 21.528700000000004, -137.1074, 114.03868843814436, -49.61294711838193, 55.97122738243202]`입니다.
@@ -774,10 +784,7 @@ Episode 타이밍 행에 기록된 주기이며, 카메라 진단의 수신 FPS�
 키 입력은 터미널에 초점을 두고 사용합니다. GUI를 닫은 뒤에는 Xbox와 터미널로 조작할 수 있습니다.
 Recorder의 **종료** 버튼과 Ctrl+C는 기존 정지 절차를 거쳐 수집을 종료합니다.
 
-Share로 ARM하고 Xbox 입력이 중립일 때 **녹화** 또는 Menu로 시작합니다.
-**대기** 또는 Menu로 종료해 기존 정지와 Idle·빈 큐 확인을 거친 뒤 **저장/폐기** 또는 `s/e`를 누릅니다.
-다음 시연은 Share로 다시 ARM합니다. View+Y는 Home, View+X는 P1, View+LB/RB는 속도 단계,
-A/B는 Mark7 닫기/열기이며 기존 이동·회전 축을 사용합니다.
+기본 Recorder의 자동 ARM, Home 녹화 시작 조건 및 키맵은 문서 상단의 **기본 Recorder · 팀 QP native** 절을 따른다. 저장·폐기 대기 중에는 새로운 이동 명령을 보내지 않는다.
 
 CLI 전용으로 수집할 때는 데이터셋을 명시합니다. 기존 `--run-dir`도 새 디렉터리에 저장하는 별도 경로로 유지합니다.
 

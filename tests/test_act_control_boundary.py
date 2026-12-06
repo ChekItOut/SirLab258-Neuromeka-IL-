@@ -1283,6 +1283,127 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.assertEqual(scheduler.phase, "disarmed")
             self.assertFalse(self.xbox.motion_permitted)
 
+    def test_default_record_selects_native_team_and_home_only(self):
+        from scripts.act import collect
+
+        for options, sdk_ratios in (([], (.8, 1.)), (["--team-qp", "low"], (.1, .5))):
+            with (self.subTest(options=options), patch.object(sys, "argv", ["act record", "--gui", *options]),
+                  patch.object(sys.stdin, "isatty", return_value=True),
+                  patch("scripts.act.recorder_gui.RecorderWindow") as window,
+                  patch.object(collect, "load_work_start_route") as trial_route,
+                  patch.object(collect, "_collect") as record):
+                window.return_value.run.side_effect = lambda callback: callback()
+                collect.main()
+                args, _, limits, _ = record.call_args.args
+                self.assertEqual(args.joint_solver, "team_qp")
+                self.assertEqual((limits.vel_ratio, limits.acc_ratio), sdk_ratios)
+                self.assertEqual(limits.home.joints_deg, collect._REVIEWED_HOME)
+                self.assertEqual((limits.home.vel_ratio, limits.home.acc_ratio, limits.home.tolerance_deg),
+                                 (16., 5., .5))
+                self.assertFalse(limits.enable_p1)
+                self.assertIsNone(limits.arm_start)
+                self.assertEqual(args.movej_work_start.joints_deg, collect._REVIEWED_WORK_START)
+                self.assertEqual(args.movej_work_start.movej_exit_targets, ())
+                trial_route.assert_not_called()
+
+    def test_team_startup_auto_arms_only_after_neutral_and_sends_no_motion(self):
+        with self.open_team_session(operational=True) as session:
+            dispatches = 0
+
+            def read_controller():
+                nonlocal dispatches
+                if self.source.read.call_count == 1:
+                    return XboxSample(1., (1., 0., 0., 0., 0., 0., 0.))
+                if self.source.read.call_count == 2:
+                    self.assertEqual(self.rpc.sent, [])
+                if session.phase == "armed":
+                    dispatches += 1
+                    return XboxSample(1., NEUTRAL, share=dispatches == 2)
+                return XboxSample(1., NEUTRAL)
+
+            self.source.read.side_effect = read_controller
+
+            def end_session():
+                if session.stop_confirmed and session.phase == "disarmed" and dispatches >= 2:
+                    return signal.SIGTERM
+                self.assertLess(self.source.read.call_count, 80, "Startup did not reach neutral teleop")
+
+            self.assertTrue(session.run(lambda: "", pending_signal=end_session), session.error)
+            self.assertEqual(dispatches, 2)
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 1)
+            self.assertNotIn("MoveTeleJ", self.rpc.sent)
+            self.assertNotIn("MoveJ", self.rpc.sent)
+            self.transport.write.assert_not_called()
+
+    def test_team_home_ignores_controls_then_arms_on_neutral_unless_manually_disarmed(self):
+        home = self.task.Home((1, 2, 3, 4, 5, 6), 16, 5, .5, .15)
+        self.limits = replace(self.limits, home=home)
+        neutral = XboxSample(1., NEUTRAL)
+        chord = XboxSample(1., NEUTRAL, view=True, y=True)
+
+        def move_home():
+            # Ordinary inputs first appear after MoveJ. The confirmation reads
+            # this exact sample before the simulated operator releases the controls.
+            self.sample = XboxSample(1., (1., 0., 0., 0., 1., 0., 0.),
+                                     view=True, y=True, rb=True, record=True, grasp=True)
+            self.rpc.joints = list(home.joints_deg)
+            return common_msgs.Response(code=0)
+
+        self.rpc.fail["MoveJ"] = move_home
+        with self.open_team_session(operational=True) as session:
+            self.arm(session)
+            self.assertEqual(session.phase, "armed", session.error)
+            self.sample = chord
+            self.assertFalse(session.exec_collection())
+            self.assertEqual(session.phase, "disarmed", session.error)
+            self.assertTrue(session.stop_confirmed)
+            session.poll_operator()  # Motion and buttons remain held after arrival.
+            self.assertEqual(session.phase, "disarmed")
+            self.assertEqual(self.rpc.sent.count("MoveJ"), 1)
+            self.sample = neutral
+            session.poll_operator()
+            self.assertEqual(session.phase, "armed", session.error)
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 2)
+            self.assertNotIn("MoveTeleJ", self.rpc.sent)
+            self.transport.write.assert_not_called()
+            self.assertAlmostEqual(self.xbox.translation_speed * 1000, 100.)
+            self.assertFalse(self.xbox.recording_active)
+            self.expect_unsaved(session)
+
+            self.sample = XboxSample(1., NEUTRAL, share=True)
+            self.assertFalse(session.exec_collection())
+            self.sample = neutral
+            session.poll_operator()
+            self.sample = chord
+            session.poll_operator()  # Manual Home is still available while disarmed.
+            self.sample = neutral
+            session.poll_operator()
+            self.assertEqual(session.phase, "disarmed", session.error)
+            self.assertEqual(self.rpc.sent.count("MoveJ"), 2)
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 2)
+
+    def test_team_home_share_interrupts_movej_and_prevents_auto_arm(self):
+        self.limits = replace(self.limits, home=self.task.Home((1, 2, 3, 4, 5, 6), 16, 5, .5, .15))
+
+        def stop_during_move():
+            self.sample = XboxSample(1., NEUTRAL, share=True)
+            return common_msgs.Response(code=0)
+
+        self.rpc.fail["MoveJ"] = stop_during_move
+        with self.open_team_session(operational=True) as session:
+            self.arm(session)
+            self.sample = XboxSample(1., NEUTRAL, view=True, y=True)
+            self.assertFalse(session.exec_collection())
+            self.assertTrue(session.stop_confirmed, session.error)
+            self.assertEqual(self.rpc.sent[-2:], ["MoveJ", "StopMotion"])
+            request, = [req for name, req, _ in self.rpc.calls if name == "StopMotion"]
+            self.assertEqual(request.category, StopCategory.CAT2)
+            self.sample = XboxSample(1., NEUTRAL)
+            session.poll_operator()
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 1)
+            self.transport.write.assert_not_called()
+            self.expect_unsaved(session)
+
     def test_qp_view_a_uses_default_home_entry_and_arm_is_independent(self):
         from scripts.act import collect
 
@@ -1855,7 +1976,7 @@ class TaskAbsoluteTests(unittest.TestCase):
             np.testing.assert_array_equal(raw["p_0"][:], np.tile(np.float32(self.rpc.tcp), (3, 1)))
         self.check_preprocessed_actions(train, expected, [[0.], [0.], [1.]])
 
-    def open_team_session(self, *, release_trace=None):
+    def open_team_session(self, *, release_trace=None, operational=False, recording_timing=None):
         from scripts.act.team_joint import TeamJointTeleop
 
         model = self.joint_fixture()
@@ -1865,7 +1986,136 @@ class TaskAbsoluteTests(unittest.TestCase):
         return self.task.guarded_xbox_scheduler(
             self.config, robot=self.robot, xbox=self.xbox, mark7=self.gripper, limits=self.limits,
             lock_path=self.tmp / "test.lock", camera={"wrist": self.camera}, release_trace=release_trace,
-            joint_controller=model, team_controller=TeamJointTeleop())
+            joint_controller=model, team_controller=TeamJointTeleop(), operational_team=operational,
+            recording_timing=recording_timing)
+
+    def test_operational_teleop_keeps_moving_outside_capture_and_saves_the_prior_ack(self):
+        from scripts.act.collect import collection_config
+        from scripts.act.dataset import CAMERAS, TASK, validate
+        from scripts.act.recording_timing import RecordingTiming
+        from scripts.act.team_joint import TeamJointTeleop
+
+        model = self.joint_fixture()
+        origin = np.array(self.rpc.joints)
+        self.rpc.method = control_msgs.TELE_JOINT_RELATIVE
+        home = self.task.Home(tuple(origin), 16., 5., .5, .1)
+        self.limits = replace(self.limits, home=home, linear_mm_s=200., angular_deg_s=28.65,
+                              vel_ratio=.8, acc_ratio=1.)
+        config = collection_config(self.tmp)
+        config.robot_config.control_dt = self.xbox.control_dt = 1/30
+        cameras = {name: Mock(_thread_running=True, last_read=None, get_all=Mock(return_value={
+            "rgb": np.zeros((480, 640, 3), np.uint8), "intrinsics": np.eye(3),
+        })) for name in CAMERAS}
+        timing = RecordingTiming(self.tmp / "timing", cameras, control_dt_s=1/30)
+        timing.directory.mkdir()
+        lateral = (1., 0., 0., 0., 0., 0., 0.)
+        with self.task.guarded_xbox_scheduler(
+                config, robot=self.robot, xbox=self.xbox, mark7=self.gripper, limits=self.limits,
+                lock_path=self.tmp / "test.lock", camera=cameras, joint_controller=model,
+                team_controller=TeamJointTeleop(), recording_timing=timing, operational_team=True) as session:
+            self.assertTrue(session._arm())
+
+            def samples():
+                yield XboxSample(1., lateral, open=True)
+                self.assertEqual(self.rpc.sent.count("MoveTeleJ"), 1)
+                self.assertEqual(self.gripper.last_written_command, 1)
+                self.assertEqual((len(timing.rows), session.data_collector.traj_len), (0, 0))
+                cameras[CAMERAS[0]].get_all.assert_not_called()
+                self.rpc.joints[0] = origin[0] + .51
+                yield XboxSample(1., lateral, record=True)
+                self.assertFalse(self.xbox.recording_active)
+                self.assertEqual(self.rpc.sent.count("MoveTeleJ"), 2)
+                self.assertEqual(session.episode_result, "Home Position으로 이동한 후 녹화를 시작하세요. (View+Y)")
+                self.rpc.joints[0] = origin[0] + .49
+                yield XboxSample(1., NEUTRAL)
+                yield XboxSample(1., NEUTRAL, record=True)
+                self.assertTrue(self.xbox.recording_active)
+                self.assertEqual(len(timing.rows), 1)
+                self.assertEqual(self.rpc.sent.count("MoveTeleJ"), 2)
+                yield XboxSample(1., lateral, grasp=True)
+                yield XboxSample(1., NEUTRAL, record=True)
+
+            self.source.read.side_effect = samples()
+            self.assertTrue(session.exec_collection(), session.error)
+            self.assertEqual((session.phase, session.stop_confirmed), ("disarmed", True))
+            self.assertNotIn("MoveJ", self.rpc.sent)
+            self.source.read.side_effect = lambda: XboxSample(1., NEUTRAL)
+            self.assertTrue(session.key("s"), session.error)
+            self.assertTrue(session._auto_arm_pending)
+            session.poll_operator()
+            self.assertEqual(session.phase, "armed", session.error)
+        moves = [req for name, req, _ in self.rpc.calls if name == "MoveTeleJ"]
+        self.assertEqual(len(moves), 3)
+        self.assertTrue(all(req.method == control_msgs.TELE_JOINT_RELATIVE for req in moves))
+        uninterrupted = TeamJointTeleop()
+        uninterrupted.reset(origin)
+        expected_moves = []
+        for axes in (lateral, lateral, NEUTRAL, NEUTRAL, lateral):
+            candidate = uninterrupted.prepare(XboxSample(1., axes), 100/30)
+            if candidate is not None:
+                expected_moves.append(candidate.astype(np.float32))
+                uninterrupted.accept(candidate)
+        np.testing.assert_array_equal([req.jpos for req in moves], expected_moves)
+        expected = np.array([model.pose(origin + req.jpos, reference_tcp=self.rpc.tcp)
+                             for req in moves[-2:]], dtype=np.float32)
+        with h5py.File(self.tmp / "data" / TASK / "0.h5") as data:
+            np.testing.assert_array_equal(data["tele_abs_control_0"][:], expected)
+            np.testing.assert_array_equal(data["gripper_command_0"][:, 0], [1., 0.])
+        metadata = json.loads((timing.directory / "0.json").read_text())
+        first, second = metadata["frames"]
+        self.assertIsNone(first["arm_sent_host_s"])
+        self.assertEqual(first["action_source_ack_host_s"], metadata["initial_action_ack_host_s"])
+        self.assertIsNotNone(second["arm_accepted_host_s"])
+        self.assertEqual(len(validate(self.tmp)), 1)
+
+    def test_operational_discard_rearms_but_free_teleop_fault_latches(self):
+        origin = (-10.71, -20.91, -120.74, 120., -52.4, 9.43)
+        self.limits = replace(self.limits, home=self.task.Home(origin, 16., 5., .5, .1))
+        left = XboxSample(1., (1., 0., 0., 0., 0., 0., 0.))
+        with self.open_team_session(operational=True) as session:
+            self.assertTrue(session._arm())
+            self.assertTrue(self.episode(session, left, XboxSample(1., NEUTRAL, record=True)), session.error)
+            self.source.read.side_effect = lambda: XboxSample(1., NEUTRAL)
+            self.assertTrue(session.key("e"))
+            session.poll_operator()
+            self.assertEqual(session.phase, "armed", session.error)
+            self.assertFalse(self.xbox.recording_active)
+            self.rpc.fail["MoveTeleJ"] = lambda: common_msgs.Response(code=39, msg="rejected")
+            self.source.read.side_effect = [left]
+            self.assertFalse(session.exec_collection())
+            self.assertEqual(session.phase, "fault")
+            self.assertTrue(session.stop_confirmed)
+            self.assertFalse(session._auto_arm_pending)
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 2)
+            self.expect_unsaved(session)
+
+    def test_operational_share_during_save_cancels_auto_arm(self):
+        origin = (-10.71, -20.91, -120.74, 120., -52.4, 9.43)
+        self.limits = replace(self.limits, home=self.task.Home(origin, 16., 5., .5, .1))
+        left = (1., 0., 0., 0., 0., 0., 0.)
+        with self.open_team_session(operational=True) as session:
+            self.assertTrue(session._arm())
+            self.assertTrue(self.episode(session, XboxSample(1., left), XboxSample(1., NEUTRAL, record=True)))
+            stopped_calls = list(self.rpc.sent)
+            writing, polled = Event(), Event()
+
+            def save(_id, _frames):
+                writing.set()
+                self.assertTrue(polled.wait(timeout=1.0))
+
+            def operator():
+                share = writing.is_set() and not polled.is_set()
+                if share:
+                    polled.set()
+                return XboxSample(1., left, share=share, grasp=True, record=True)
+
+            self.source.read.side_effect = operator
+            with patch.object(session, "_save_episode", side_effect=save):
+                self.assertTrue(session.key("s"))
+            self.assertEqual(self.rpc.sent, stopped_calls)
+            self.assertFalse(session._auto_arm_pending)
+            self.assertEqual(session.phase, "disarmed")
+            self.transport.write.assert_not_called()
 
     def test_team_relative_gripper_only_then_menu_stops_without_empty_episode(self):
         from tools.diagnostics.release_trace import ReleaseTrace

@@ -14,7 +14,7 @@ from scripts.act.dataset import CAMERAS, DEFAULT_ROOT, TASK, Dataset, create_dat
 
 
 ROOT = Path(__file__).resolve().parents[2]
-OPERATION_PROFILE = ROOT / ".act_deploy/operation.json"
+OPERATION_PROFILE = ROOT / "scripts/act/team-operation.json"
 WORK_START_TRIAL = ROOT / "scripts/act/work-start-trial.json"
 QP_WORK_START_ROUTE = ROOT / "scripts/act/work-start-from-home.json"
 MEASURED_TRANSLATION_PROFILE = ROOT / "scripts/act/measured-translation-trial.json"
@@ -129,17 +129,17 @@ def _read_joint_model(sdk, limits, dt, profile, solver):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     motion = parser.add_mutually_exclusive_group()
-    motion.add_argument("--limits", type=Path, help="approved operation JSON (default: .act_deploy/operation.json)")
+    motion.add_argument("--limits", type=Path, help="select an explicit operation JSON (default: team-operation.json)")
     motion.add_argument("--trial-work-start-movej", choices=("from-home", "to-home"),
                         help="authorize one direction for this session at MoveJ 5/5; request motion on the Xbox")
     motion.add_argument("--trial-joint", dest="joint_solver", action="store_const", const="exact_ik",
                         help="use measured TCP input and PC IK with SDK Joint Absolute for this session")
     motion.add_argument("--trial-qp", dest="joint_solver", action="store_const", const="mobility_qp",
                         help="prioritize Xbox motion with incremental QP and SDK Joint Absolute")
-    motion.add_argument("--team-qp", choices=("low", "native"), nargs="?", const="low",
-                        help="team 30 Hz Joint Relative trial (default low ratios; native after field verification)")
+    motion.add_argument("--team-qp", choices=("low", "native"), nargs="?", const="native",
+                        help="team 30 Hz Joint Relative (default: native 0.8/1.0; low: 0.10/0.5)")
     parser.add_argument("--work-start-route", type=Path, metavar="PROFILE",
-                        help="override the QP robot's default Home-to-work-start View+A route")
+                        help="override the legacy --trial-qp Home-to-work-start View+A route")
     parser.add_argument("--ip", help="override devices.ip in the operation JSON")
     parser.add_argument("--xbox", help="override devices.xbox in the operation JSON")
     parser.add_argument("--share-code", type=int, help="override devices.share_code in the operation JSON")
@@ -153,10 +153,8 @@ def main():
     parser.add_argument("--release-trace", type=Path, metavar="NEW_JSON",
                         help="save bounded input, arm and Home diagnostics after the session closes")
     args = parser.parse_args()
-    if args.team_qp:
-        args.joint_solver = "team_qp"
-    if args.work_start_route is not None and args.joint_solver not in ("mobility_qp", "team_qp"):
-        parser.error("--work-start-route requires --trial-qp or --team-qp")
+    if args.work_start_route is not None and args.joint_solver != "mobility_qp":
+        parser.error("--work-start-route requires --trial-qp")
     if not (args.gui or args.dataset or args.new_dataset is not None or args.run_dir):
         parser.error("choose --dataset, --new-dataset, --gui or --run-dir")
     if args.gui and args.run_dir:
@@ -177,13 +175,24 @@ def main():
     except (OSError, TypeError, KeyError, ValueError) as exc:
         path = args.limits or (WORK_START_TRIAL if args.trial_work_start_movej else OPERATION_PROFILE)
         parser.error(f"{path}: {exc}")
+    if spec.get("controller") == "team_qp":
+        args.joint_solver = "team_qp"
+        args.team_qp = args.team_qp or "native"
+        if args.team_qp == "low":
+            limits = replace(limits, vel_ratio=0.10, acc_ratio=0.5)
     devices = spec.get("devices", {})
     if not isinstance(devices, dict):
         parser.error(f"{args.limits}: devices must be a JSON object")
     if args.trial_work_start_movej and args.ip not in (None, devices.get("ip")):
         parser.error("The work-start trial uses the robot IP in the built-in trial profile")
     args.movej_work_start = None
-    if args.joint_solver in ("mobility_qp", "team_qp"):
+    if args.joint_solver == "team_qp":
+        from scripts.act.task_absolute import ArmStart
+
+        # The direct return from the retired work-start pose was never commissioned.
+        # Keep only that existing Home exclusion, without loading the trial route.
+        args.movej_work_start = ArmStart(_REVIEWED_WORK_START, tolerance_deg=0.5)
+    elif args.joint_solver == "mobility_qp":
         try:
             limits, args.movej_work_start = load_work_start_route(args.work_start_route, limits,
                                                                   args.ip or devices.get("ip"))
@@ -297,8 +306,6 @@ def _record(args, run, spec, limits, dataset, writer, gui):
 
         team = TeamJointTeleop()
         config.robot_config = replace(config.robot_config, control_dt=1. / team.parameters["control_hz"])
-        if args.team_qp == "native":
-            limits = replace(limits, vel_ratio=team.parameters["vel_ratio"], acc_ratio=team.parameters["acc_ratio"])
     with ExitStack() as devices:
         trace = None
         profile = {}
@@ -329,7 +336,9 @@ def _record(args, run, spec, limits, dataset, writer, gui):
                 profile["team_parameters"] = team.parameters
                 profile["team_sdk_speed"] = args.team_qp
                 profile["tcp_step_limit_applied"] = False
-            if args.movej_work_start is not None:
+                profile["home_locked_origin"] = {"joints_deg": list(args.movej_work_start.joints_deg),
+                                                 "tolerance_deg": args.movej_work_start.tolerance_deg}
+            elif args.movej_work_start is not None:
                 profile["work_start_route"] = {"path": str((args.work_start_route or QP_WORK_START_ROUTE).resolve()),
                                                "home": asdict(limits.home), "enable_p1": limits.enable_p1,
                                                "routes": asdict(args.movej_work_start)}
@@ -375,12 +384,15 @@ def _record(args, run, spec, limits, dataset, writer, gui):
         with guarded_xbox_scheduler(config, robot=robot, xbox=xbox, mark7=mark7, limits=limits,
                                     lock_path=lock, camera=cameras, recording_timing=timing,
                                     release_trace=trace, joint_controller=joint_controller,
-                                    work_start_route=args.movej_work_start, team_controller=team) as session:
+                                    work_start_route=args.movej_work_start, team_controller=team,
+                                    operational_team=team is not None) as session:
+            if team is not None:
+                profile["initial_translation_mm_s"] = 1000. * xbox.translation_speed
             if args.joint_solver:
                 state = session.latest_robot_state
                 frames = {key: state.get(key) for key in ("ref_frame", "tool_frame")}
                 profile["startup_frames"] = frames
-                print(f"Joint trial uses base / flange. Controller ref_frame={frames['ref_frame']}, "
+                print(f"Joint control uses base / flange. Controller ref_frame={frames['ref_frame']}, "
                       f"tool_frame={frames['tool_frame']}.", flush=True)
             if dataset is not None and not session.select_dataset(dataset):
                 raise RuntimeError("Could not attach the selected Dataset to the Collector")
@@ -397,9 +409,12 @@ def _record(args, run, spec, limits, dataset, writer, gui):
                        "mobility_qp": "Mobility QP / Joint Absolute",
                        "team_qp": "Team QP / Joint Relative (30 Hz)"}[args.joint_solver]
             print(f"Motion profile: {args.limits.resolve()} ({backend} SDK vel_ratio={limits.vel_ratio:g}, "
-                  f"acc_ratio={limits.acc_ratio:g})\n"
-                  f"DISARM on entry. Output: {run}. Share = ARM/DISARM; Menu = record/stop; s/e = save/discard.",
-                  flush=True)
+                  f"acc_ratio={limits.acc_ratio:g}). Output: {run}.", flush=True)
+            if team is not None:
+                print(f"Automatic ARM requires neutral input. Translation {profile['initial_translation_mm_s']:g} mm/s. "
+                      "Share = ARM/DISARM; View+Y = Home; Menu = record from Home/stop; s/e = save/discard.", flush=True)
+            else:
+                print("DISARM on entry. Share = ARM/DISARM; Menu = record/stop; s/e = save/discard.", flush=True)
             if limits.arm_start is not None:
                 if args.trial_work_start_movej:
                     print(f"Session-only MoveJ trial {args.trial_work_start_movej} at 5/5. "
@@ -408,7 +423,7 @@ def _record(args, run, spec, limits, dataset, writer, gui):
                       f"{list(limits.arm_start.joints_deg)}, ±{limits.arm_start.tolerance_deg:g}° per joint.",
                       flush=True)
             route = args.movej_work_start or limits.arm_start
-            if route is not None and limits.home is not None:
+            if team is None and route is not None and limits.home is not None:
                 origins = (f"Home (±{route.tolerance_deg:g}° per joint)"
                            if route.movej_from_joints_deg == (limits.home.joints_deg,)
                            else str(len(route.movej_from_joints_deg)))

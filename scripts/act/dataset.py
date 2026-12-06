@@ -224,11 +224,11 @@ def validate(run):
             if (entry["frames"] != count or entry["duration_s"] != duration
                     or (entry["start_joints_deg"], entry["start_tcp_mm_deg"]) != start):
                 raise ValueError(f"{episode}: Manifest does not match the raw data")
-        _timing_report(episode.name, frames)
+        _timing_report(episode.name, frames, initial_ack=metadata.get("initial_action_ack_host_s"))
     return episodes
 
 
-def _timing_report(episode, frames):
+def _timing_report(episode, frames, *, initial_ack=None):
     host_keys = ("frame_host_s", "robot_observed_host_s", "arm_sent_host_s",
                  "arm_accepted_host_s", "gripper_done_host_s")
     times = np.asarray([[frame[key] for key in host_keys] for frame in frames], dtype=float)
@@ -237,7 +237,11 @@ def _timing_report(episode, frames):
     if (not np.isfinite(observations).all() or (np.diff(observations, axis=1) < 0).any()
             or not np.isfinite(times[sent]).all() or (np.diff(times[sent], axis=1) < 0).any()):
         raise ValueError(f"{episode}: inconsistent host timestamps")
-    last_ack = None
+    if initial_ack is not None and (
+            sent[0] or not isinstance(initial_ack, (int, float)) or not np.isfinite(initial_ack)
+            or initial_ack > frames[0]["frame_host_s"]):
+        raise ValueError(f"{episode}: initial held action must precede capture")
+    last_ack = initial_ack
     for row, was_sent in zip(frames, sent):
         if was_sent:
             last_ack = row["arm_accepted_host_s"]

@@ -559,6 +559,8 @@ class RecorderWindow:
                     state_text, color = "첫 관절 ACK 대기", "#8a5614"
                 elif recording:
                     state_text, color = "녹화 중", "#b42332"
+                elif armed and session.operational_team:
+                    state_text, color = "텔레오프 중 · 녹화 대기", "#126b4c"
                 else:
                     state_text, color = "녹화 대기", secondary
                 update_label(state, text=state_text, foreground=color)
@@ -566,7 +568,8 @@ class RecorderWindow:
                 update_label(clock, text=f"{int(minutes):02d}:{seconds:04.1f}")
                 update_label(metrics, text=f"Episode {active.next_episode}  ·  {frame_count:,} 프레임  ·  기록 {fps:.1f} FPS")
                 xbox = session.xbox
-                update_label(speed, text=f"속도 {xbox.speed_level}/{xbox.SPEED_LEVELS} · "
+                speed_title = "입력 속도" if xbox.operational_team else f"속도 {xbox.speed_level}/{xbox.SPEED_LEVELS}"
+                update_label(speed, text=f"{speed_title} · "
                                          f"{xbox.translation_speed * 1000:g} mm/s · {xbox.rotation_speed:g} rad/s")
                 observation = session.latest_robot_state
                 if observation is not None:

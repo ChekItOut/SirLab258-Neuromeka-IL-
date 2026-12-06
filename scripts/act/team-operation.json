@@ -1,0 +1,32 @@
+{
+  "controller": "team_qp",
+  "devices": {
+    "ip": "192.168.1.114",
+    "xbox": "/dev/input/by-id/usb-Microsoft_Controller_3039373030353130383832313231-event-joystick",
+    "mark7_port": "/dev/serial/by-id/usb-Arduino_LLC_Arduino_Micro-if00",
+    "share_code": null
+  },
+  "wired_usb_confirmed": true,
+  "limits": {
+    "approved": true,
+    "enforce_tcp_bounds": false,
+    "linear_mm_s": 200.0,
+    "angular_deg_s": 28.65,
+    "vel_ratio": 0.8,
+    "acc_ratio": 1.0,
+    "rpc_s": 0.5,
+    "settle_s": 2.0,
+    "detect_tracking_stall": true,
+    "home": {
+      "joints_deg": [0.005221, 40.003174, -129.99664, 90.00087, 0.000435, 90.507],
+      "vel_ratio": 16.0,
+      "acc_ratio": 5.0,
+      "tolerance_deg": 0.5,
+      "settle_s": 120.0
+    }
+  },
+  "xbox": {
+    "max_pos_speed": 0.150,
+    "max_rot_speed": 0.3
+  }
+}

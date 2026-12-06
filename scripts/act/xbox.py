@@ -1,5 +1,6 @@
 """Xbox input for the official Neuromeka IL Task Absolute collector."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
 from numbers import Real
@@ -61,6 +62,9 @@ class EvdevXbox:
         self._poll = None
         self.capture_raw_axes = False
         self._x_code = codes.BTN_X
+        self._key_event, self._sync_event, self._sync_dropped = codes.EV_KEY, codes.EV_SYN, codes.SYN_DROPPED
+        self._keys = None
+        self._watch_stop = self._share_press = False
         self.axes = (codes.ABS_X, codes.ABS_Y, codes.ABS_Z, codes.ABS_RZ,
                      codes.ABS_RX, codes.ABS_HAT0X, codes.ABS_HAT0Y)
         self.buttons = {
@@ -87,7 +91,7 @@ class EvdevXbox:
             raise
         return source
 
-    def read(self):
+    def read(self, *, interrupt_only=False):
         # Query current kernel state even when no input events have arrived.
         timestamp = self.clock()
         if self._poll is not None and self._poll.poll(0):
@@ -102,13 +106,48 @@ class EvdevXbox:
             axes.append(value if index in (2, 3) else 2 * value - 1)
             if raw_axes is not None:
                 raw_axes.append(axis.value)
-        keys = self.device.active_keys()
+        if interrupt_only:
+            self.begin_stop_watch()
+        if self._watch_stop:
+            # EVIOCGKEY (active_keys) flushes queued key events. Track current
+            # keys from the same fd instead, retaining a short Share down/up.
+            self._read_key_events()
+            self._watch_stop = interrupt_only
+        else:
+            self._keys = set(self.device.active_keys())
+        keys = self._keys
         return XboxSample(timestamp, tuple(axes), raw_axes=None if raw_axes is None else tuple(raw_axes),
                           x=self._x_code in keys,
                           **{name: code in keys for name, code in self.buttons.items()})
 
     def close(self):
         self.device.close()
+
+    def _read_key_events(self, *, baseline=False):
+        while (event := self.device.read_one()) is not None:
+            if event.type == self._sync_event and event.code == self._sync_dropped and not baseline:
+                raise OSError("Xbox evdev dropped events during stop monitoring")
+            if event.type == self._key_event:
+                if event.value == 1:
+                    self._keys.add(event.code)
+                    if event.code == self.buttons["share"]:
+                        self._share_press = True
+                elif event.value == 0:
+                    self._keys.discard(event.code)
+
+    def begin_stop_watch(self):
+        if not self._watch_stop:
+            if self._keys is None:
+                # Establish device state at startup, discarding earlier button history.
+                self._keys = set(self.device.active_keys())
+            # The previous active_keys snapshot already consumed older EV_KEY events.
+            # Clear stale synchronization reports while preserving later key changes.
+            self._read_key_events(baseline=True)
+            self._watch_stop = True
+
+    def take_share_press(self):
+        pressed, self._share_press = self._share_press, False
+        return pressed
 
 
 def _shape(value, deadzone):
@@ -210,19 +249,31 @@ class XboxDevice(BaseDevice):
         self.last_sample_time = None
         self.input_observer = None
         self.team_controller = None
+        self.operational_team = False
+        self._watching_home_stop = False
         self.recorder_action = None
         self.enable_p1 = False
         self.enable_work_start = False
         self.tracking_limit = None
         self.reset()
 
-    def use_team_input(self, controller):
+    def use_team_input(self, controller, *, operational=False):
         self.team_controller = controller
+        self.operational_team = operational
         p = controller.parameters
         self.SPEED_LEVELS = round(p["max_linear_step_mm"] / p["linear_step_delta_mm"])
-        self.speed_level = round(p["linear_step_mm"] / p["linear_step_delta_mm"])
+        if operational:
+            # 100 mm/s is between the old 97.5 and 105 mm/s settings. Keep
+            # the fractional starting point and the original +/- one-step buttons.
+            self.speed_level = (100. / p["control_hz"]) / p["linear_step_delta_mm"]
+        else:
+            self.speed_level = round(p["linear_step_mm"] / p["linear_step_delta_mm"])
         self.max_pos_speed = p["max_linear_step_mm"] * p["control_hz"] / 1000.
         self.max_rot_speed = p["angular_speed_rad_s"]
+
+    @property
+    def team_step_mm(self):
+        return self.speed_level * self.team_controller.parameters["linear_step_delta_mm"]
 
     def reset(self):
         # The official scheduler resets and reads again on the start edge.
@@ -259,6 +310,10 @@ class XboxDevice(BaseDevice):
     def recording_active(self):
         return self._active
 
+    def set_recording_active(self, active):
+        self.recording_finished = self._active and not active
+        self._active = active
+
     @property
     def gripper_input_edge(self):
         return any(self._gripper_edges)
@@ -282,7 +337,8 @@ class XboxDevice(BaseDevice):
         if permitted and (self._closed or self.last_error is not None):
             raise RuntimeError("Cannot permit motion after Xbox shutdown or a latched input error")
         if permitted != self._motion_permitted:
-            self._record_down = None
+            self._record_down = (bool(self.last_sample.record)
+                                 if self.operational_team and self.last_sample is not None else None)
         self._motion_permitted = permitted
         if not permitted:
             self._active = False
@@ -297,17 +353,24 @@ class XboxDevice(BaseDevice):
         return (not self._closed and self.last_error is None and self.last_sample_time is not None
                 and 0 <= self.clock() - self.last_sample_time <= self.max_age)
 
-    def check_neutral(self, *, home_request=None):
+    def check_neutral(self, *, home_request=None, interrupt_only=False):
         """Require a current sample, including each trigger independently."""
         if self._closed or self.last_error is not None:
             return False
         previous = self.last_sample
         try:
-            sample, axes = self._read()
+            sample, axes = self._read(interrupt_only=interrupt_only)
         except (OSError, TypeError, ValueError) as exc:
             self._fail(exc)
             return False
         translation, rotation = self._motion(axes)
+        if self.operational_team:
+            # The actual ROS-style trigger scaling can produce a small nonzero
+            # step near the evdev deadzone. Check the original team's neutral
+            # definition as well when enabling motion. Chords are checked below.
+            if not self.team_controller.motion_profile.neutral(
+                    self.team_controller.joy_axes(sample), (False,) * 12):
+                return False
         # An already accepted pose chord may be held or released in either order.
         # Fresh presses still go through the normal request and interlock checks.
         held_view = home_request is not None and previous is not None and previous.view
@@ -317,17 +380,37 @@ class XboxDevice(BaseDevice):
         return not (np.any(translation) or np.any(rotation) or np.any(axes[2:4] > 0.08)
                     or sample.record or sample.grasp and not held_a or sample.open or sample.lb or sample.rb
                     or sample.view and not held_view or sample.y and not held_y
-                    or home_request is not None and sample.x and not held_x)
+                    or (home_request is not None or self.operational_team) and sample.x and not held_x
+                    or interrupt_only and sample.share)
 
-    def poll_operator(self):
+    def poll_operator(self, *, interrupt_only=False):
         """Read requests while idle, outside the Collector's input loop."""
         if not self._closed and self.last_error is None:
             try:
-                sample, _ = self._read()
+                sample, _ = self._read(interrupt_only=interrupt_only)
                 self._record_down = bool(sample.record)
             except (OSError, TypeError, ValueError) as exc:
                 self._fail(exc)
         return self.take_operator_request()
+
+    def poll_interruption(self):
+        """Sample and consume ordinary inputs during Home or an Episode decision."""
+        request = self.poll_operator(interrupt_only=True)
+        return request if request is OperatorRequest.DISARM else None
+
+    @contextmanager
+    def watch_home_stop(self):
+        self.begin_auto_arm_wait()
+        self._watching_home_stop = True
+        try:
+            yield
+        finally:
+            self._watching_home_stop = False
+
+    def begin_auto_arm_wait(self):
+        """Retain later Share presses across a synchronous stop, Home or save."""
+        if isinstance(self.source, EvdevXbox):
+            self.source.begin_stop_watch()
 
     def _fail(self, exc):
         if self.motion_permitted:
@@ -337,8 +420,10 @@ class XboxDevice(BaseDevice):
         self.set_motion_permitted(False)
         self.last_error = str(exc) or type(exc).__name__
 
-    def _read(self):
-        sample = self.source.read()
+    def _read(self, *, interrupt_only=False):
+        interrupt_only = interrupt_only or self._watching_home_stop
+        evdev = self.operational_team and isinstance(self.source, EvdevXbox)
+        sample = self.source.read(interrupt_only=interrupt_only) if evdev else self.source.read()
         if not isinstance(sample, XboxSample):
             raise TypeError("Expected an XboxSample")
         if not 0 <= self.clock() - sample.timestamp <= self.max_age:
@@ -351,15 +436,23 @@ class XboxDevice(BaseDevice):
                    sample.view, sample.y, sample.lb, sample.rb, sample.x)
         if not all(isinstance(button, (bool, np.bool_)) for button in buttons):
             raise ValueError("Invalid Xbox button values")
-        self._handle_buttons(sample)
+        self._handle_buttons(sample, interrupt_only=interrupt_only)
+        if evdev and self.source.take_share_press():
+            self._request = OperatorRequest.DISARM
+            self.set_motion_permitted(False)
         self.last_sample_time = sample.timestamp
         return sample, axes
 
-    def _handle_buttons(self, sample):
+    def _handle_buttons(self, sample, *, interrupt_only=False):
         previous, self.last_sample = self.last_sample, sample
         if self.team_controller is not None:
-            self.team_controller.observe_buttons(sample, self.motion_permitted)
+            self.team_controller.observe_buttons(sample, self.motion_permitted and not interrupt_only)
         self._gripper_edges = (False, False)
+        if interrupt_only:
+            if sample.share and (previous is None or not previous.share):
+                self._request = OperatorRequest.DISARM
+                self.set_motion_permitted(False)
+            return
         if previous is None:
             return
         if sample.share and not previous.share:
@@ -370,12 +463,14 @@ class XboxDevice(BaseDevice):
                 self._request = OperatorRequest.ARM
             return
         if sample.view:
-            if not self.motion_permitted and self._request is None:
+            if (self.operational_team or not self.motion_permitted) and self._request is None:
                 if self.enable_work_start and sample.grasp:
                     if not (previous.grasp or sample.x or sample.y or sample.open or sample.share
                             or sample.record or sample.lb or sample.rb):
                         self._request = OperatorRequest.WORK_START
                 elif sample.y and not (previous.view and previous.y):
+                    if self.operational_team:
+                        self.begin_auto_arm_wait()
                     self._request = OperatorRequest.HOME
                 elif (self.enable_p1 and sample.x and not sample.y
                       and not (previous.view and previous.x)):
@@ -505,6 +600,14 @@ class XboxDevice(BaseDevice):
                 or action == ("stop" if self._active else "record"))
         edge = edge and not (sample.share or sample.view)
         self._record_down = bool(sample.record)
+        if self.operational_team:
+            # A recording-stop tick dispatches no motion or Mark7 command.
+            # Keep the last applied binary command for the next episode.
+            if self.gripper_input_edge and not (edge and self._active):
+                self.gripper = int(self._gripper_edges[1])
+            # The scheduler admits Menu against this frame's measured joints.
+            # Xbox and the motion profile stay live regardless of recording.
+            return self._output(pose.tolist(), button=edge)
         if self.team_controller is None or not self._active:
             translation, rotation = self._motion(axes)
             translating = bool(np.any(translation))

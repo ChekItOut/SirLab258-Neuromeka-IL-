@@ -1,6 +1,7 @@
 """Foreground ownership and stop boundary for the official Xbox Collector."""
 
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from fcntl import LOCK_EX, LOCK_NB, flock
 from functools import partial
@@ -29,6 +30,9 @@ _LOG = logging.getLogger(__name__)
 _ARM_READBACK_S = 0.2  # Official Controller.set_teleop() waits this long after StartTeleOp.
 _ENTRY_READBACK_S = 0.2
 _GA12_CONTROL_VERSIONS = ("3.3.2-GA12", "3.3.2-GA12 [2026.09.15]")
+_STOP_OR_RECOVERY = frozenset((common_msgs.OP_SYSTEM_OFF, common_msgs.OP_VIOLATE, common_msgs.OP_COLLISION,
+                               common_msgs.OP_STOP_AND_OFF, common_msgs.OP_POWER_OFF, common_msgs.OP_RECOVER_HARD,
+                               common_msgs.OP_RECOVER_SOFT, common_msgs.OP_MANUAL_RECOVER))
 _P1_JOINTS_DEG = (-44.0722, 21.528700000000004, -137.1074, 114.03868843814436, -49.61294711838193, 55.97122738243202)
 _MOVEJ_NAMES = {OperatorRequest.P1: "P1", OperatorRequest.WORK_START: "Work start"}
 
@@ -187,12 +191,13 @@ def _ack(response, command, *, read=False):
 
 @contextmanager
 def guarded_xbox_scheduler(config, *, robot, xbox, mark7, limits, lock_path, camera=None, release_trace=None,
-                           recording_timing=None, joint_controller=None, work_start_route=None, team_controller=None):
+                           recording_timing=None, joint_controller=None, work_start_route=None, team_controller=None,
+                           operational_team=False):
     """Own the foreground Collector and its devices for the duration of the context."""
     if limits.approved is not True:
         raise ValueError("Explicit approval of Task Absolute limits is required")
     if team_controller is not None:
-        xbox.use_team_input(team_controller)
+        xbox.use_team_input(team_controller, operational=operational_team)
     (robot_id,) = config.robot_config.robot_ids
     if (xbox.max_pos_speed * 1000 > limits.linear_mm_s
             or np.rad2deg(xbox.max_rot_speed) > limits.angular_deg_s):
@@ -216,15 +221,16 @@ def guarded_xbox_scheduler(config, *, robot, xbox, mark7, limits, lock_path, cam
     with Path(lock_path).open("a") as lock:
         flock(lock, LOCK_EX | LOCK_NB)
         work_start_route = work_start_route or limits.arm_start
-        xbox.enable_p1 = limits.enable_p1 is True and limits.home is not None
-        xbox.enable_work_start = work_start_route is not None and limits.home is not None
+        xbox.enable_p1 = not operational_team and limits.enable_p1 is True and limits.home is not None
+        xbox.enable_work_start = not operational_team and work_start_route is not None and limits.home is not None
         xbox.tracking_limit = limits.tracking_limit if team_controller is None else None
         xbox.max_target_step_mm = limits.linear_mm_s * xbox.control_dt
         scheduler = create_xbox_scheduler(
             config, robot=robot, xbox=xbox, mark7=mark7, camera=camera,
             scheduler_type=partial(_GuardedScheduler, xbox=xbox, limits=limits, release_trace=release_trace,
                                    recording_timing=recording_timing, joint_controller=joint_controller,
-                                   work_start_route=work_start_route, team_controller=team_controller),
+                                   work_start_route=work_start_route, team_controller=team_controller,
+                                   operational_team=operational_team),
         )
         try:
             yield scheduler
@@ -236,12 +242,16 @@ class _GuardedScheduler(DataCollectionScheduler):
     """Reuse the Collector loop and writer, own its lifecycle and SDK send boundary."""
 
     def __init__(self, *, robot, xbox, limits, release_trace=None, recording_timing=None, joint_controller=None,
-                 work_start_route=None, team_controller=None, **kwargs):
+                 work_start_route=None, team_controller=None, operational_team=False, **kwargs):
         (arm,) = robot.values()
         self.xbox, self.limits = xbox, limits
         self._work_start_route = work_start_route
         self._joint_controller = joint_controller
         self._team = team_controller
+        self.operational_team = operational_team
+        self._auto_arm_pending = False
+        self._manual_disarm = False
+        self._last_joint_ack_at = None
         self._saved_teleop_params = None
         self._team_buffer = None
         self._team_gripper_frame_ready = False
@@ -323,6 +333,10 @@ class _GuardedScheduler(DataCollectionScheduler):
             raise RuntimeError("Connected physical controller state required")
         self._frame_state = state
         self.latest_robot_state = state
+        if (self.operational_team and self.phase != "fault" and state["op_state"] in _STOP_OR_RECOVERY
+                and (self._stopping or self.phase in ("arming", "armed", "home"))):
+            # A subsequent Idle cannot turn an observed protective stop into a normal completion.
+            raise RuntimeError(f"Controller entered {common_msgs.OpState.Name(state['op_state'])}")
         return state
 
     def _stage_team_frame(self, **data):
@@ -441,7 +455,7 @@ class _GuardedScheduler(DataCollectionScheduler):
         self._check_interrupt()
         if (mode != "task_abs" or self.phase != "armed" or self._owned_motion != "teleop"
                 or not self.xbox.motion_permitted or self.shutdown):
-            raise RuntimeError("Collector requires a verified explicit ARM "
+            raise RuntimeError("Collector requires a verified ARM "
                                f"(phase={self.phase}, owner={self._owned_motion}, "
                                f"Xbox permitted={self.xbox.motion_permitted}, requested mode={mode})")
 
@@ -473,16 +487,29 @@ class _GuardedScheduler(DataCollectionScheduler):
 
             self._wait(check_entry_again, min(_ENTRY_READBACK_S, self.limits.settle_s),
                        f"{self._mode_name} mode lost before Collector entry: {observation}")
-        if self._team is not None:
+        if self.operational_team:
+            print("ARM verified. Teleop is active. Menu starts a recording at Home; Share disarms.", flush=True)
+        elif self._team is not None:
             print("ARM verified. Menu opens capture. The first accepted arm movement starts ACT recording. "
                   "Wait for the recording confirmation before a grasp or release needed for training.", flush=True)
         else:
             print("ARM verified. Menu starts/ends an episode; Share stops and discards it.")
 
-    def _arm(self):
-        if self.phase != "disarmed" or self.shutdown or self.pending_episode:
+    def _arm(self, *, automatic=False):
+        if self.phase != "disarmed" or self.shutdown or self.pending_episode or self.saving_episode:
             return False
-        if not self.xbox.check_neutral() or self.xbox.take_operator_request() is not None:
+
+        def neutral():
+            ready = self.xbox.check_neutral(interrupt_only=True) if automatic else self.xbox.check_neutral()
+            request = self.xbox.take_operator_request()
+            if automatic and request is OperatorRequest.DISARM:
+                self._manual_disarm = True
+                self._auto_arm_pending = False
+            return ready and request is None
+
+        if not neutral():
+            if self.operational_team and self.xbox.last_error is not None:
+                self._end_motion(self.xbox.last_error)
             return False
         last_observation = None
         retryable = True
@@ -504,9 +531,9 @@ class _GuardedScheduler(DataCollectionScheduler):
                         f"Work start q (deg) {np.round(start.joints_deg, 2).tolist()}.")
 
         def require_neutral():
-            neutral = self.xbox.check_neutral()
-            request = self.xbox.take_operator_request()
-            if not neutral or request is not None:
+            if not neutral():
+                if automatic and self._manual_disarm and self.xbox.last_error is None:
+                    raise _OperatorDisarmed
                 raise RuntimeError(self.xbox.last_error or "Xbox no longer neutral or operator request during ARM")
 
         def observe_mode():
@@ -550,7 +577,7 @@ class _GuardedScheduler(DataCollectionScheduler):
                     return False
                 self.episode_result = ""
             self._require_ready_drives(check_controller=True)
-            if not self.xbox.check_neutral() or self.xbox.take_operator_request() is not None:
+            if not neutral():
                 return False
             self.phase = "arming"
             self.stop_confirmed = False
@@ -587,8 +614,15 @@ class _GuardedScheduler(DataCollectionScheduler):
             self.phase = "armed"
             self.stop_confirmed = False
             self._last_target = self._last_joint_target = self._sent_at = None
+            self._last_joint_ack_at = None
+            self._auto_arm_pending = self._manual_disarm = False
+            if self.operational_team:
+                self.xbox.set_recording_active(False)
             self._last_requested_tcp = None
             return True
+        except _OperatorDisarmed:
+            self._end_motion()
+            return False
         except BaseException as exc:
             failed_at = monotonic() if self._arm_request_at is not None else None
             self._end_motion(exc)
@@ -679,7 +713,8 @@ class _GuardedScheduler(DataCollectionScheduler):
             raise RuntimeError("Joint Relative requires the current Collector observation")
         started = monotonic()
         sample = self.xbox.last_sample
-        candidate = self._team.prepare(sample, self.xbox.speed_level * self._team.parameters["linear_step_delta_mm"])
+        candidate = self._team.prepare(sample, self.xbox.team_step_mm)
+        capture = not self.operational_team or self.xbox.recording_active
         if self._release_trace is not None:
             self._release_trace.observe_input(sample, self._team.translation, self._team.rotation,
                                               motion_active=candidate is not None)
@@ -703,8 +738,8 @@ class _GuardedScheduler(DataCollectionScheduler):
             if target is None:
                 self._team_gripper_frame_ready = True
                 return
-            if self._recording_timing is not None:
-                self._recording_timing.hold_action()
+            if capture and self._recording_timing is not None:
+                self._recording_timing.hold_action(accepted_at=self._last_joint_ack_at)
         else:
             self._sent_at = monotonic()
             reply = received_at = None
@@ -719,15 +754,17 @@ class _GuardedScheduler(DataCollectionScheduler):
             _ack(reply, "MoveTeleJ Joint Relative")
             self._team.accept(candidate)
             self._last_joint_target, self._last_target = absolute, target
+            self._last_joint_ack_at = received_at
             if self._stall_detector is not None:
                 self._stall_detector.acknowledge(target, active=True, sent_at=self._sent_at, ack_at=received_at)
-            if self._recording_timing is not None:
+            if capture and self._recording_timing is not None:
                 self._recording_timing.arm_action(self._sent_at, accepted_at=received_at)
 
-        frame[f"tele_abs_control_{self.robot_ids[0]}"] = target.copy()
-        self._append_team_frame(**frame)
-        if self.data_collector.traj_len == 1:
-            print("ACT recording active. First Joint Relative MoveTeleJ ACK recorded.", flush=True)
+        if capture:
+            frame[f"tele_abs_control_{self.robot_ids[0]}"] = target.copy()
+            self._append_team_frame(**frame)
+            if self.data_collector.traj_len == 1:
+                print("ACT recording active. First frame uses an acknowledged Joint Relative target.", flush=True)
         self._team_gripper_frame_ready = True
 
     def _raise_tracking_stall(self, target, readback, *, stopping=False):
@@ -746,7 +783,8 @@ class _GuardedScheduler(DataCollectionScheduler):
 
     def _send_tcp(self, tpos):
         if (self.phase != "armed" or not self._collection_triggered or self.shutdown
-                or not self.xbox.motion_permitted or not (self.xbox.recording_active or self._soft_stopping)):
+                or not self.xbox.motion_permitted
+                or not (self.operational_team or self.xbox.recording_active or self._soft_stopping)):
             raise RuntimeError(f"Unauthorized {self._mode_name} target")
         dt = self.robot_config.control_dt
         if self._team is None and self._sent_at is not None and not self._soft_stopping:
@@ -845,7 +883,7 @@ class _GuardedScheduler(DataCollectionScheduler):
         else:
             # The official loop calls Mark7 after this tick's mode, input and
             # arm dispatch have succeeded, including a skipped neutral tick.
-            permitted = self._team_gripper_frame_ready and self.xbox.recording_active
+            permitted = self._team_gripper_frame_ready and (self.operational_team or self.xbox.recording_active)
             self._team_gripper_frame_ready = False
         if (self.phase != "armed" or not permitted or self.shutdown
                 or not self.xbox.motion_permitted or not self.xbox.sample_is_current()):
@@ -856,12 +894,14 @@ class _GuardedScheduler(DataCollectionScheduler):
                 return
             mark7 = self.robot[self.robot_ids[0]].gripper_client
             previous = mark7.last_written_command
-        self._official_gripper(mode, value)
+        if not self.operational_team or self.xbox.gripper_input_edge:
+            self._official_gripper(mode, value)
         if before_first_ack and previous != mark7.last_written_command:
             command = mark7.last_written_command
             self._teleop_event("gripper_before_first_joint_ack", gripper_command=command)
-            print(f"Mark7 {'open' if command else 'grasp'} command sent before ACT recording. "
-                  "Training includes gripper actions from the first accepted arm movement.", flush=True)
+            if not self.operational_team or self.xbox.recording_active:
+                print(f"Mark7 {'open' if command else 'grasp'} command sent before ACT recording. "
+                      "Training includes gripper actions from the first accepted arm movement.", flush=True)
         if self._recording_timing is not None and not self._soft_stopping:
             self._recording_timing.gripper_done()
 
@@ -890,6 +930,7 @@ class _GuardedScheduler(DataCollectionScheduler):
 
     def _end_motion(self, error=None):
         self._stopping = True
+        self._auto_arm_pending = False
         self._team_gripper_frame_ready = False
         self._team_buffer = None
         self.xbox.set_motion_permitted(False)
@@ -924,16 +965,20 @@ class _GuardedScheduler(DataCollectionScheduler):
         finally:
             self._stopping = False
 
-    def collect_buffer(self):
+    def collect_buffer(self, *, include_images=True):
         self._check_interrupt()
         self._frame_state = None
-        if self._recording_timing is not None:
+        if include_images and self._recording_timing is not None:
             self._recording_timing.begin_frame()
-        if self._release_trace is None and self._stall_detector is None:
+        if include_images and self._release_trace is None and self._stall_detector is None:
             return super().collect_buffer()
         started_at = monotonic()
-        observation = super().collect_buffer()
         robot_id = self.robot_ids[0]
+        if include_images:
+            observation = super().collect_buffer()
+        else:
+            # Free teleop uses the current robot sample without copying either RGB image.
+            observation = {f"p_{robot_id}": self.get_robot_data()["p"]}
         state = self._frame_state
         if self._release_trace is not None:
             self._release_trace.observe_frame(started_at, self._state_reply_at, observation[f"p_{robot_id}"],
@@ -945,6 +990,53 @@ class _GuardedScheduler(DataCollectionScheduler):
                 in_teleop=state["op_state"] == ROBOT_STATE.TELE_OP)
         return observation
 
+    def _operational_tick(self):
+        """Dispatch one Xbox frame. Menu changes capture without resetting relative control."""
+        device = self.xbox.get_input(robot_pose=self.latest_robot_state["p"])
+        request = self.xbox.take_operator_request()
+        if self.xbox.last_error is not None:
+            raise RuntimeError(self.xbox.last_error)
+        if request is OperatorRequest.DISARM:
+            self._manual_disarm = True
+            raise _OperatorDisarmed
+        if not device["valid"]:
+            raise RuntimeError("Xbox input unavailable during team teleop")
+        toggle = device["button"]
+        recording = self.xbox.recording_active
+        returning_home = request is OperatorRequest.HOME
+        if recording and toggle and not returning_home:
+            self.xbox.begin_auto_arm_wait()
+        frame = self.collect_buffer(include_images=not returning_home and (recording != toggle))
+        if returning_home or (recording and toggle):
+            state = self._frame_state
+            if state["op_state"] != ROBOT_STATE.TELE_OP:
+                raise RuntimeError(f"Joint Relative lost before stop, controller state {state['op_state']}")
+            if self._stall_evidence is not None:
+                self._raise_tracking_stall(None, {"op_state": state["op_state"]}, stopping=True)
+            if returning_home:
+                self.home(request)
+                return request
+        if toggle:
+            if recording:
+                self.xbox.set_recording_active(False)
+                self.exec_soft_stop(None, self.robot_config.control_dt)
+                self.exec_finish_movement()
+                return
+            home = self.limits.home
+            joints = _vector(self._frame_state["q"], 6)
+            if np.max(np.abs(joints - home.joints_deg)) <= home.tolerance_deg:
+                self.episode_result = ""
+                self.xbox.set_recording_active(True)
+                print("Recording requested at Home.", flush=True)
+            else:
+                self.episode_result = "Home Position으로 이동한 후 녹화를 시작하세요. (View+Y)"
+                print(self.episode_result, flush=True)
+        robot_id = self.robot_ids[0]
+        frame[f"gripper_command_{robot_id}"] = self.xbox.gripper
+        self._stage_team_frame(**frame)
+        self._send_tcp(self._frame_state["p"])
+        self._move_gripper("thread", {robot_id: self.xbox.gripper})
+
     def exec_collection(self, mode="current"):
         if mode == "start":
             return self.home()  # Home then require a new Share edge. No automatic ARM.
@@ -952,6 +1044,7 @@ class _GuardedScheduler(DataCollectionScheduler):
                 or self._collection_triggered or self.shutdown):
             return False
         self._collection_triggered = True
+        ended_for_home = False
         try:
             if self.limits.detect_tracking_stall:
                 self._stall_detector = TrackingStallDetector(self.robot_config.control_dt)
@@ -959,10 +1052,20 @@ class _GuardedScheduler(DataCollectionScheduler):
                 self._release_trace.begin_episode()
             if self._recording_timing is not None:
                 self._recording_timing.reset()
-            self._collection_fn()  # Official loop in the foreground so exceptions propagate.
+            if self.operational_team:
+                self.exec_start_movement()
+                while self._collection_triggered:
+                    started = monotonic()
+                    ended_for_home = self._operational_tick() is OperatorRequest.HOME
+                    if self._collection_triggered:
+                        sleep(max(0., self.robot_config.control_dt - (monotonic() - started)))
+            else:
+                self._collection_fn()  # Official loop in the foreground so exceptions propagate.
             self.pending_episode = (self.phase == "disarmed" and self.stop_confirmed and not self.shutdown
                                     and self.xbox.recording_finished and self.data_collector.traj_len > 0)
         except _OperatorDisarmed:
+            if self.operational_team:
+                self._manual_disarm = True
             self._end_motion()
         except BaseException as exc:
             self._end_motion(exc)
@@ -978,10 +1081,15 @@ class _GuardedScheduler(DataCollectionScheduler):
                                                    error=self.error, stop_confirmed=self.stop_confirmed)
             if not self.pending_episode:
                 if self.data_collector.traj_len:
-                    self.episode_result = "Episode discarded before save."
+                    if ended_for_home:
+                        self.episode_result = f"{self.episode_result} Home 요청으로 녹화 중인 Episode를 폐기했습니다.".strip()
+                    else:
+                        self.episode_result = "Episode discarded before save."
                 elif self._team is not None and self.phase == "disarmed" and self.xbox.recording_finished:
                     self.episode_result = "첫 관절 ACK 전에 종료했습니다. 기록된 Episode가 없습니다."
                     print(self.episode_result, flush=True)
+                    if self.operational_team and self.stop_confirmed and not self._manual_disarm and not self.shutdown:
+                        self._auto_arm_pending = True
                 self.data_collector.init_data_buffer()
                 if self._recording_timing is not None:
                     self._recording_timing.reset()
@@ -1009,6 +1117,8 @@ class _GuardedScheduler(DataCollectionScheduler):
             if not at_start and not self._leaving_work_start:
                 return
         self._teleop_event("work_start_movej_locked", target=target, measured_q_deg=joints.tolist())
+        if self.operational_team:
+            raise _WorkStartRouteLocked("이전 작업 시작 자세에서 Home으로 직접 복귀하는 경로는 현장 미승인입니다.")
         if target == "work_start" and start.movej_from_joints_deg == (self.limits.home.joints_deg,):
             raise _WorkStartRouteLocked(f"View+A requires Home (±{start.tolerance_deg:g}° per joint). "
                                         f"Measured J1–J6: {joints.round(2).tolist()}°.")
@@ -1016,6 +1126,34 @@ class _GuardedScheduler(DataCollectionScheduler):
                                     f"{joints.round(2).tolist()}°. Check the field-approved route in the trial profile.")
 
     def home(self, request=None):
+        if not self.operational_team:
+            return self._move_to_preset(request)
+        if request is not OperatorRequest.HOME:
+            return False
+        try:
+            with self.xbox.watch_home_stop():
+                if self.phase == "armed":
+                    self._end_motion()
+                    if self.phase != "disarmed" or not self.stop_confirmed:
+                        return False
+                return self._move_to_preset(request)
+        except OSError as exc:
+            self._end_motion(exc)
+            return False
+
+    def _home_input_ready(self, request):
+        ready = self.xbox.check_neutral(home_request=request)
+        if not ready and not self.operational_team:
+            return False
+        pending = self.xbox.take_operator_request()
+        if self.operational_team and self.xbox.last_error is not None:
+            raise RuntimeError(self.xbox.last_error)
+        if self.operational_team and pending is OperatorRequest.DISARM:
+            self._manual_disarm = True
+            raise _OperatorDisarmed
+        return ready and pending is None
+
+    def _move_to_preset(self, request):
         home = self.limits.home
         p1 = request is OperatorRequest.P1
         work_start = request is OperatorRequest.WORK_START
@@ -1024,8 +1162,7 @@ class _GuardedScheduler(DataCollectionScheduler):
         if work_start and self._work_start_route is None:
             return False
         if (home is None or self.phase != "disarmed" or self.shutdown or self.pending_episode
-                or self.saving_episode or self._collection_triggered or not self.xbox.check_neutral(home_request=request)
-                or self.xbox.take_operator_request() is not None):
+                or self.saving_episode or self._collection_triggered):
             return False
         target = _P1_JOINTS_DEG if p1 else home.joints_deg
         name = _MOVEJ_NAMES.get(request, "Home")
@@ -1034,6 +1171,8 @@ class _GuardedScheduler(DataCollectionScheduler):
             target = self._work_start_route.joints_deg
             tolerance = min(tolerance, self._work_start_route.tolerance_deg)
         try:
+            if not self._home_input_ready(request):
+                return False
             self.phase = "home"
             self._home_request = request
             self.stop_confirmed = False
@@ -1046,11 +1185,19 @@ class _GuardedScheduler(DataCollectionScheduler):
                 params["home_pos"] = original
 
             def arrived():
-                if not self.xbox.check_neutral(home_request=request):
-                    raise RuntimeError(f"Xbox during {name}: {self.xbox.last_error or 'input not neutral'}")
-                pending = self.xbox.take_operator_request()
-                if pending is not None:
-                    raise RuntimeError(f"Xbox {pending.name} requested during {name}")
+                if self.operational_team:
+                    interrupt = self.xbox.poll_interruption()
+                    if self.xbox.last_error is not None:
+                        raise RuntimeError(self.xbox.last_error)
+                    if interrupt is OperatorRequest.DISARM:
+                        self._manual_disarm = True
+                        raise _OperatorDisarmed
+                else:
+                    if not self.xbox.check_neutral(home_request=request):
+                        raise RuntimeError(f"Xbox during {name}: {self.xbox.last_error or 'input not neutral'}")
+                    pending = self.xbox.take_operator_request()
+                    if pending is not None:
+                        raise RuntimeError(f"Xbox {pending.name} requested during {name}")
                 state = self.get_robot_data()
                 if self._release_trace is not None:
                     self._release_trace.observe_home(monotonic(), state)
@@ -1066,9 +1213,18 @@ class _GuardedScheduler(DataCollectionScheduler):
             if work_start or self._leaving_work_start:
                 self._teleop_event("work_start_movej_reached", target=name, measured_q_deg=list(self.latest_robot_state["q"]),
                                    target_q_deg=list(target))
-            if self._work_start_route is not None:
+            if self.operational_team:
+                self._poll_paused_input()
+                if self.phase == "fault":
+                    return False
+                self._auto_arm_pending = not self._manual_disarm
+                self.episode_result = "Home 도착."
+            elif self._work_start_route is not None:
                 self.episode_result = f"{name} reached. DISARM."
             return True
+        except _OperatorDisarmed:
+            self._end_motion()
+            return False
         except _WorkStartRouteLocked as exc:
             # The existing Idle read confirmed a stationary arm; no SDK move was sent.
             self.phase, self.stop_confirmed = "disarmed", True
@@ -1100,7 +1256,7 @@ class _GuardedScheduler(DataCollectionScheduler):
         name = _MOVEJ_NAMES.get(self._home_request, "Home")
         self._check_work_start_route(state)
         self._require_ready_drives(check_controller=True)
-        if not self.xbox.check_neutral(home_request=self._home_request) or self.xbox.take_operator_request() is not None:
+        if not self._home_input_ready(self._home_request):
             raise RuntimeError(f"Xbox not neutral or new request before {name} send")
         self._check_interrupt()
         self._owned_motion = "home"
@@ -1113,15 +1269,33 @@ class _GuardedScheduler(DataCollectionScheduler):
                              blending_type=blending_type), f"MoveJ {name}")
 
     def poll_operator(self):
+        if self.operational_team and (self.pending_episode or self.saving_episode):
+            self._poll_paused_input()
+            return
+        if self._auto_arm_pending and self.phase == "disarmed":
+            self._arm(automatic=True)
+            return
         request = self.xbox.poll_operator()
         if self.xbox.last_error is not None:
             self._end_motion(self.xbox.last_error)
         elif request is OperatorRequest.ARM:
             self._arm()
         elif request is OperatorRequest.DISARM:
+            if self.operational_team:
+                self._manual_disarm = True
             self._end_motion()
         elif request in (OperatorRequest.HOME, OperatorRequest.P1, OperatorRequest.WORK_START):
             self.home(request)
+
+    def _poll_paused_input(self):
+        if self.phase == "fault":
+            return
+        request = self.xbox.poll_interruption()
+        if self.xbox.last_error is not None:
+            self._end_motion(self.xbox.last_error)
+        elif request is OperatorRequest.DISARM:
+            self._manual_disarm = True
+            self._auto_arm_pending = False
 
     def select_dataset(self, dataset):
         if (self.phase != "disarmed" or self.pending_episode or self._collection_triggered
@@ -1136,12 +1310,31 @@ class _GuardedScheduler(DataCollectionScheduler):
         self.episode_result = ""
         return True
 
+    def _save_episode(self, episode_id, frames):
+        self.data_collector.save_data_buffer()
+        if self._recording_timing is not None:
+            self._recording_timing.save(episode_id, frames)
+        if self.dataset is None:
+            self.data_collector.visualize_last_data()
+        else:
+            try:
+                self.data_collector.visualize_last_data()
+            finally:
+                home = self.limits.home
+                references = [] if home is None else [("home", home.joints_deg, home.tolerance_deg)]
+                if home is not None and self.xbox.enable_p1:
+                    references.append(("p1", _P1_JOINTS_DEG, home.tolerance_deg))
+                start = self._work_start_route
+                if start is not None and self.xbox.enable_work_start:
+                    references.append(("work_start", start.joints_deg, start.tolerance_deg))
+                self.dataset.register(episode_id, frames, self._recording_timing.rows, references)
+
     def key(self, char):
         if self.shutdown or self.phase == "fault":
             return False
-        if char in ("1", "2"):
+        if not self.operational_team and char in ("1", "2"):
             return self.home()
-        if char == "3":
+        if not self.operational_team and char == "3":
             return self.exec_collection()
         if self.pending_episode and char in ("s", "e"):
             episode_id = self.data_collector.traj_num
@@ -1159,23 +1352,18 @@ class _GuardedScheduler(DataCollectionScheduler):
             self.pending_episode = False
             try:
                 if char == "s":
-                    self.data_collector.save_data_buffer()
-                    if self._recording_timing is not None:
-                        self._recording_timing.save(episode_id, frames)
-                    if self.dataset is None:
-                        self.data_collector.visualize_last_data()
+                    if self.operational_team:
+                        # Saving plots/HDF5 can take seconds. The arm is stopped; keep
+                        # reading Share/disconnect while this single writer finishes.
+                        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="act-save") as writer:
+                            saved = writer.submit(self._save_episode, episode_id, frames)
+                            while not saved.done():
+                                self._check_interrupt()
+                                self._poll_paused_input()
+                                sleep(self.robot_config.control_dt)
+                            saved.result()
                     else:
-                        try:
-                            self.data_collector.visualize_last_data()
-                        finally:
-                            home = self.limits.home
-                            references = [] if home is None else [("home", home.joints_deg, home.tolerance_deg)]
-                            if home is not None and self.limits.enable_p1:
-                                references.append(("p1", _P1_JOINTS_DEG, home.tolerance_deg))
-                            start = self._work_start_route
-                            if start is not None:
-                                references.append(("work_start", start.joints_deg, start.tolerance_deg))
-                            self.dataset.register(episode_id, frames, self._recording_timing.rows, references)
+                        self._save_episode(episode_id, frames)
                     self.episode_result = f"Episode {episode_id} saved."
                 else:
                     self.episode_result = f"Episode {episode_id} discarded."
@@ -1192,6 +1380,9 @@ class _GuardedScheduler(DataCollectionScheduler):
                 self.saving_episode = False
             if char == "e":
                 print("Not saved", flush=True)
+            if self.operational_team and self.phase == "disarmed" and not self.shutdown:
+                self._poll_paused_input()
+                self._auto_arm_pending = self.phase == "disarmed" and not self._manual_disarm
             return True
         return False
 
@@ -1213,6 +1404,7 @@ class _GuardedScheduler(DataCollectionScheduler):
         handlers = ({sig: signal.signal(sig, self._signal) for sig in (signal.SIGINT, signal.SIGTERM)}
                     if pending_signal is None else {})
         try:
+            self._auto_arm_pending = self.operational_team and not self._manual_disarm
             while not self.shutdown and self.phase != "fault":
                 self._check_interrupt()
                 key = read_key()
