@@ -5,7 +5,10 @@ from functools import partial
 import importlib
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import signal
@@ -56,7 +59,8 @@ class FakeRpc:
         self.tcp = POSE.copy()
         self.servos, self.brakes = [True] * 6, [False] * 6
         self.sdk.control = SimpleNamespace(**{name: partial(self.call, name) for name in (
-            "StartTeleOp", "StopTeleOp", "StopMotion", "GetTeleOpState", "MoveTeleL", "MoveJ", "GetControlInfo")})
+            "StartTeleOp", "StopTeleOp", "StopMotion", "GetTeleOpState", "MoveTeleL", "MoveTeleJ",
+            "MoveJ", "GetControlInfo")})
         self.sdk.rtde = SimpleNamespace(**{name: partial(self.call, name) for name in (
             "GetControlData", "GetMotionData", "GetServoData")})
 
@@ -1635,6 +1639,126 @@ class TaskAbsoluteTests(unittest.TestCase):
         for key, start in report["requested_host_s"].items():
             self.assertLessEqual(start, report["observed_host_s"][key])
         self.assertTrue(all(call[0].startswith("get_") for call in sdk.method_calls))
+
+    def test_release_trace_separates_joint_request_fk_ack_and_observation(self):
+        from tools.diagnostics.release_trace import ReleaseTrace
+
+        trace = ReleaseTrace()
+        trace.begin_episode()
+        measured = np.array(POSE)
+        requested = measured + [3., 0., 0., 0., 0., 0.]
+        q = np.array([.123456789, 2., 3., 4., 5., 6.], dtype=np.float32)
+        for tick, (mm, reply) in enumerate(((1., {"code": "0"}), (2., {"code": "9"}), (3., None))):
+            fk_pose = measured + [mm, 0., 0., 0., 0., 0.]
+            trace.observe_frame(tick, tick + .001, measured, [0.] * 6, requested_at=tick)
+            trace.record_send(tick + .002, None if reply is None else tick + .003, fk_pose, reply,
+                              requested_tcp=requested, joint_target=q, solve_s=.0007)
+        requested[0] = q[0] = fk_pose[0] = -1.
+        trace.finish_episode(frames=3, phase="fault", error="test", stop_confirmed=True)
+        report = trace.save(self.tmp / "joint-attempts.json")
+        self.assertIn("MoveTeleJ", report["scope"])
+        frames = report["frames"]
+        self.assertEqual([row["acked"] for row in frames], [True, False, False])
+        self.assertEqual([row["sdk_code"] for row in frames], ["0", "9", None])
+        self.assertEqual([row["target_tcp_mm_deg"][0] for row in frames], [101., 102., 103.])
+        self.assertEqual([row["position_error_mm"] for row in frames], [None, 1., 1.])
+        for row in frames:
+            self.assertEqual(row["requested_tcp_mm_deg"][0], 103.)
+            self.assertEqual(row["measured_tcp_mm_deg"], POSE)
+            self.assertEqual(row["target_joints_deg"][0], float(np.float32(.123456789)))
+            self.assertEqual(row["solve_s"], .0007)
+        self.assertEqual(report["collection_attempts"][0]["accepted_moves"], 1)
+
+    def test_joint_sdk_ack_fk_roundtrips_through_rgb_hdf5_and_act_preprocessing(self):
+        from scripts.act.collect import collection_config
+        from scripts.act.dataset import CAMERAS, TASK
+        from scripts.act.integration import create_xbox_scheduler
+        from scripts.act.joint_teleop import JointTeleop
+        from test_act_ik_precheck import MODEL, LIMITS
+        from tools.diagnostics.release_trace import ReleaseTrace
+
+        model = JointTeleop(MODEL, LIMITS)
+        self.rpc.joints = [-10.71, -20.91, -120.74, 120., -52.4, 9.43]
+        self.rpc.tcp = model.pose(self.rpc.joints).tolist()
+        self.xbox.translation_reference = "measured_tcp"
+        self.xbox.max_target_step_mm = self.xbox.max_pos_speed * 1000. * self.xbox.control_dt
+        self.rpc.sdk.rtde = self.task._DeadlineStub(self.rpc.sdk.rtde, self.limits.rpc_s)
+        self.rpc.sdk.control = self.task._DeadlineStub(self.rpc.sdk.control, self.limits.rpc_s)
+        cameras = {
+            name: Mock(_thread_running=True, get_all=Mock(return_value={
+                "rgb": np.full((480, 640, 3), index, np.uint8), "intrinsics": np.eye(3),
+            })) for index, name in enumerate(CAMERAS, start=1)
+        }
+        train = self.tmp / "train"
+        session = create_xbox_scheduler(collection_config(train), robot=self.robot, xbox=self.xbox,
+                                        mark7=self.gripper, camera=cameras)
+        collector = session.data_collector
+        self.source.read.side_effect = [
+            XboxSample(1., NEUTRAL), XboxSample(1., NEUTRAL, record=True),
+            XboxSample(1., (0., -1., 0., 0., 0., 0., 0.), grasp=True), XboxSample(1., NEUTRAL, record=True)]
+        trace = ReleaseTrace()
+        trace.begin_episode()
+
+        last_acked_q = None
+
+        def dispatch(action, **settings):
+            nonlocal last_acked_q
+            observed_at = self.task.monotonic()
+            q, measured = (collector.traj[k][-1] for k in ("q_0", "p_0"))
+            trace.observe_frame(observed_at, observed_at, measured, q)
+            last_acked_q = self.task.record_joint_action(
+                self.rpc.sdk, model, collector, 0, action[0], last_acked_q,
+                vel_ratio=settings["vel_scale"][0], acc_ratio=settings["acc_scale"][0], release_trace=trace)
+
+        # Exercise the real Collector frame loop. Lifecycle hooks are outside this recording-contract test.
+        self.xbox.set_motion_permitted(True)
+        session._collection_triggered = True
+        with patch.multiple(session, exec_start_movement=Mock(), exec_soft_stop=Mock(), exec_finish_movement=Mock()), \
+                patch.object(session.robot_cluster, "tele_move", side_effect=dispatch):
+            session._collection_fn()
+        trace_rows = trace.save(self.tmp / "trace.json")["frames"]
+        wire = [(request, deadline) for name, request, deadline in self.rpc.calls if name == "MoveTeleJ"]
+        self.assertEqual(collector.traj_len, len(wire))
+        self.assertEqual(len(wire), 2)
+        self.assertGreater(self.transport.write.call_count, 0)
+        np.testing.assert_array_equal(last_acked_q, wire[-1][0].jpos)
+        expected = []
+        for (request, deadline), frame in zip(wire, trace_rows, strict=True):
+            self.assertEqual((request.method, deadline), (control_msgs.TELE_JOINT_ABSOLUTE, self.limits.rpc_s))
+            self.assertTrue(frame["acked"])
+            np.testing.assert_array_equal(frame["target_joints_deg"], request.jpos)
+            expected.append(model.pose(request.jpos, reference_tcp=frame["requested_tcp_mm_deg"]))
+        expected = np.array(expected, dtype=np.float32)
+        np.testing.assert_array_equal(self.xbox.last_acked_xyz.astype(np.float32), expected[-1, :3])
+        collector.save_data_buffer()
+        with h5py.File(train / "data" / TASK / "0.h5") as raw:
+            sample = {key: value[:] for key, value in raw.items()}
+        np.testing.assert_array_equal(sample["tele_abs_control_0"], expected)
+        np.testing.assert_array_equal(sample["p_0"], np.tile(np.float32(self.rpc.tcp), (2, 1)))
+        self.assertGreater(np.linalg.norm(expected[-1, :3] - sample["p_0"][-1, :3]), .01)
+        # The official CLI locates data relative to its installed helpers; stage them as in prepare_training.sh.
+        root = Path(__file__).resolve().parents[1]
+        official = root / "external/neuromeka-il/train"
+        shutil.copytree(official / "nrmk_il/src", train / "src")
+        process = subprocess.run([root / ".venv_act/bin/python", "-B", official / "preprocess.py", "--task", TASK],
+                                 env={**os.environ, "PYTHONPATH": str(train / "src")}, capture_output=True, text=True)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        with h5py.File(train / "processed_data" / TASK / "0.h5") as data:
+            processed = {key: value[:] for key, value in data.items()}
+        np.testing.assert_allclose(processed["action.end_pos"], expected[:, :3] / 1000)
+        np.testing.assert_allclose(processed["action.end_ori"][-1, 0],
+                                   self.task.rpy_matrix(np.deg2rad(expected[-1, 3:])), atol=2e-7)
+        np.testing.assert_array_equal(processed["action.gripper_command"], [[1.], [0.]])
+        for index, name in enumerate(CAMERAS, start=1):
+            self.assertTrue((processed[f"observation.images.rgb.{name}"] == index).all())
+
+        requested = np.array(self.rpc.tcp)
+        collector.update_data_buffer(tele_abs_control_0=requested)
+        self.rpc.fail["MoveTeleJ"] = lambda: common_msgs.Response(code=3)
+        with self.assertRaisesRegex(RuntimeError, "MoveTeleJ rejected or unconfirmed"):
+            self.task.record_joint_action(self.rpc.sdk, model, collector, 0, requested, last_acked_q,
+                                          vel_ratio=.1, acc_ratio=.5)
+        self.assertIs(collector.traj["tele_abs_control_0"][-1], requested)
 
     def test_release_trace_reports_relative_rotation_motion_and_truncation(self):
         from tools.diagnostics.release_trace import ReleaseTrace

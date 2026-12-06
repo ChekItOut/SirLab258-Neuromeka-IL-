@@ -5,6 +5,8 @@ from time import monotonic
 
 import numpy as np
 
+from .joint_teleop import Indy7Kinematics, _pose_values, _rotate, _rotvec, _six, rpy_matrix
+
 
 _OBSERVED_J4_STALL_DEG = 165.9056
 
@@ -23,83 +25,15 @@ class IKTrial:
             raise ValueError("Invalid J4 trial interval or IK deadline")
 
 
-def _six(value):
-    v = np.asarray(value, dtype=float)
-    if v.shape != (6,) or not np.isfinite(v).all():
-        raise ValueError("Expected six finite joint or pose components")
-    return v
-
-
-def rpy_matrix(rpy):
-    """The official Rz @ Ry @ Rx convention, evaluated in float64."""
-    roll, pitch, yaw = np.asarray(rpy, dtype=np.float64)
-    sr, sp, sy = np.sin((roll, pitch, yaw))
-    cr, cp, cy = np.cos((roll, pitch, yaw))
-    return np.array([
-        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
-        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
-        [-sp, cp * sr, cp * cr],
-    ])
-
-
-def _rotvec(r):
-    skew = np.array([r[2, 1]-r[1, 2], r[0, 2]-r[2, 0], r[1, 0]-r[0, 1]]) / 2
-    sine = np.linalg.norm(skew)
-    angle = np.arctan2(sine, (np.trace(r)-1)/2)
-    if angle > np.pi - 1e-5:
-        raise ValueError("Ambiguous local rotation")
-    return skew if sine < 1e-10 else skew * (angle/sine)
-
-
-def _rotate(v):
-    x, y, z = v
-    k = np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
-    t = np.linalg.norm(v)
-    return np.eye(3) + np.sinc(t/np.pi)*k + .5*np.sinc(t/(2*np.pi))**2*(k@k)
-
-
-def _pose_values(pos, rot):
-    # At gimbal lock choose yaw=0; both Euler representations describe the same TCP rotation.
-    h = np.hypot(rot[0, 0], rot[1, 0])
-    if h < 1e-10:
-        roll, yaw = np.arctan2(-rot[1, 2], rot[1, 1]), 0.
-    else:
-        roll, yaw = np.arctan2(rot[2, 1], rot[2, 2]), np.arctan2(rot[1, 0], rot[0, 0])
-    return np.r_[pos*1000, np.rad2deg([roll, np.arctan2(-rot[2, 0], h), yaw])]
-
-
 def _check_deadline(deadline):
     if monotonic() >= deadline:
         raise TimeoutError("IK precheck deadline exceeded")
 
 
-class LocalIK:
+class LocalIK(Indy7Kinematics):
     def __init__(self, mdh, safety, trial):
-        if len(mdh) != 6 or any((v["index"], v["parent"], v["type"]) != (i, i-1, 0)
-                                for i, v in enumerate(mdh)):
-            raise ValueError("Expected six serial revolute MDH links")
-        alpha, theta, a, d = (_six([v[k] for v in mdh]) for k in ("alpha", "theta0", "a", "d0"))
-        self.theta = np.deg2rad(theta)
-        self.rx = np.array([rpy_matrix((t, 0., 0.)) for t in np.deg2rad(alpha)])
-        self.offset = np.array([r @ [x, 0., z] for r, x, z in zip(self.rx, a/1000, d/1000)])
-        self.low = np.deg2rad(_six(safety["joint_lower_limits"]))
-        self.high = np.deg2rad(_six(safety["joint_upper_limits"]))
-        if np.any(self.low >= self.high):
-            raise ValueError("Invalid controller joint limits")
+        super().__init__(mdh, safety)
         self.trial = trial
-
-    def _fk(self, q):
-        r, p = np.eye(3), np.zeros(3)
-        axes, origins = [], []
-        angles = self.theta + q
-        for rx, offset, c, s in zip(self.rx, self.offset, np.cos(angles), np.sin(angles)):
-            p = p + r @ offset
-            r = r @ rx
-            origins.append(p)
-            axes.append(r[:, 2])
-            r = r @ [[c, -s, 0.], [s, c, 0.], [0., 0., 1.]]
-        jac = np.column_stack((np.cross(axes, p - origins), axes)).T
-        return p, r, jac
 
     def _solve(self, q, p, r, sign, deadline):
         seed = q

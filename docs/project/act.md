@@ -2,6 +2,25 @@
 
 Capstone ACT는 [공식 Neuromeka IL](https://github.com/neuromeka-robotics/neuromeka-il/tree/6d3e1bb9bfe7e4886f83141c443df39f7078fad0) `6d3e1bb9bfe7e4886f83141c443df39f7078fad0`의 Task Absolute 파이프라인을 사용합니다. Xbox는 SpaceMouse 입력 계약으로, Mark7은 공식 그리퍼 호출 계약으로 연동합니다. RGB Recorder는 RealSense 컬러 스트림만 엽니다. 기존 QP Teleop과 ROS Workspace는 Base용으로 유지합니다. 오프라인 검증과 운영자가 수행한 실물 검증 결과를 단계별로 기록합니다.
 
+## PC 관절 제어 개발 브랜치
+
+`redesign/pc-joint-teleop`에서 Xbox의 기존 XYZ·Roll·Pitch·Yaw를 절대 TCP 요청으로 사용합니다. 회전 입력이 없으면 이전에 지정한 방향을 유지합니다. 작업자가 손바닥을 위로 맞춘 뒤 병진하면 그 방향이 목표로 남고, 의도적으로 손을 기울이면 새로 지정한 기울기가 목표가 됩니다. Home과 P1의 저장된 관절값으로 계산한 베이스 수직의 TCP 성분은 각각 약 `[1.0000, −0.0089, 0.0001]`입니다. 이 계산으로 확인되는 것은 TCP +X가 위를 향한다는 점까지입니다. Mark7 손바닥 법선·손가락 축은 미확인입니다.
+
+PC는 저장된 GA12 MDH를 사용해 같은 관절 분기에서 요청 위치와 전체 회전을 함께 풉니다. 시작은 실측 관절, 그 뒤에는 직전 ACK 관절을 사용합니다. 유효한 해가 있으면 SDK Joint Absolute에 보낼 float32 관절각을 정하고, 그 FK를 요청과 동등한 Roll·Pitch·Yaw 표현 중 가까운 값으로 기록합니다. 한계 밖 자세에는 근사 자세를 송신하지 않습니다. J1 배분이나 손 방향을 자동으로 바꾸는 제어는 없습니다.
+
+장비 없이 기존 목표열과 지속 입력을 각각 비교할 수 있습니다. 첫 명령은 당시 송신한 절대 TCP를 재생합니다. 둘째 명령은 당시 측정한 병진 증가량을 매 프레임 직전 모의 FK에서 다시 적용합니다. 두 경우 모두 직전 관절 목표에 즉시 도달한다고 가정합니다.
+
+```bash
+./scripts/bin/act replay-joint tmp/act/tracking-stall.9e0cttqb/trace.json
+./scripts/bin/act replay-joint tmp/act/tracking-stall.tb7d2q9m/trace.json --held-frames 270 347
+```
+
+공식 Collector 녹화 루프와 모의 SDK에서 Xbox 입력 → PC 변환 → `MoveTeleJ` → ACK → 두 RGB와 HDF5 저장 → 공식 ACT 전처리를 검증했습니다. `p_0`는 실측 TCP, `tele_abs_control_0`는 ACK된 관절 목표의 FK입니다. 요청 TCP·송신 관절·ACK·계산 시간은 Trace에 별도로 남습니다. 추론에서도 절대 TCP 요청을 같은 변환 함수에 전달할 수 있습니다. 실제 정책을 로봇에서 실행한 결과는 없습니다.
+
+실물 `record --gui`는 기존 Task Absolute 경로를 사용합니다. 새 경로의 ARM 확인에서 Joint Absolute method 10을 선택하는 변경, 기존 이동량·정체 판정에 FK를 연결하는 변경, Soft Stop에서 마지막 ACK 관절을 재전송하는 변경은 승인 대기 중입니다. 현장용 Joint Absolute 프로필은 배포하지 않았습니다. 실제 추종, 손바닥 방향, 손잡이 정렬, 입력을 놓은 후 정지 거리 및 ARM 유지 여부는 실물 검증 항목입니다. [경로별 오프라인 결과](teleop-path-comparison.md#pc-관절-명령으로-기존-trace-재생)
+
+기존 실측 병진 경로의 현장 명령은 `./scripts/bin/act record --gui --limits scripts/act/measured-translation-trial.json`입니다. 소스 전체가 필요하면 녹화를 종료한 뒤 별도 작업 디렉터리에 `git worktree add --detach ../capstone_act-pre-redesign pre-teleop-redesign-20261206`으로 기준점을 열 수 있습니다. 태그는 실물 문제가 남은 개발 기준점 `c973268`을 가리킵니다. 해당 디렉터리에는 Git 제외 대상인 `.act_deploy/`, 가상환경 및 `tmp/act/`의 데이터·Trace·학습 결과가 복사되지 않습니다.
+
 ## 현장 수집 시험 · 파지 방향을 유지하는 작업 시작 자세
 
 기존 P1과 같은 TCP 위치·방향을 만드는 분기 4에서 실측 XYZ 병진과 공식 SDK Task Absolute를 사용합니다. 최초 진입은 **기존 Home에서 작업 시작 자세까지 저속 MoveJ 한 번**입니다. 관절값 개별 입력이나 Conty는 필요 없습니다. Xbox의 View+A가 이동을 요청하고 Share가 별도로 ARM합니다. [Home·P1 경로 비교](teleop-path-comparison.md#home에서의-최초-진입)
@@ -61,7 +80,7 @@ work_trial=$(mktemp -d .act_deploy/work-start.XXXXXXXX)
 ./scripts/bin/act record --gui --limits scripts/act/work-start-home-speed-trial.json
 ```
 
-수집 프로필은 기존 MoveJ `5/5`를 사용합니다. 위 속도 시험 파일만 `16/5`를 사용하며, 두 파일의 다른 설정은 같습니다. 이미 여유가 확인된 **동일한 출발 관절·도착 관절 경로**에서 DISARM·Idle로 수동 요청합니다(Home은 View+Y, P1은 View+X). 새 분기에서 기존 P1로 직접 넘어가는 속도 시험은 준비 경로에 포함되지 않습니다. 실측 TCP 표본에서 속도와 도착·정지를 확인하고 Home과 P1을 따로 판단합니다. P1 실측은 8/5에서 최고 44.25 mm/s, 12/5에서 68.88 mm/s였고 출발 자세가 달랐습니다. 16/5의 약 92 mm/s는 후자 경로의 비례 추정이며, 16/5 및 17.5/5의 이동 속도 실측은 없습니다. Home의 기존 속도 표본은 이미 Home 부근에서 0.09 mm 움직인 한 건입니다. 속도 시험은 수집을 시작하기 위한 선행 조건이 아닙니다.
+수집 프로필은 기존 MoveJ `5/5`를 사용합니다. 위 속도 시험 파일만 `16/5`를 사용하며, 두 파일의 다른 설정은 같습니다. 이미 여유가 확인된 **동일한 출발 관절·도착 관절 경로**에서 DISARM·Idle로 수동 요청합니다(Home은 View+Y, P1은 View+X). 새 분기에서 기존 P1로 직접 넘어가는 속도 시험은 준비 경로에 포함되지 않습니다. 실측 TCP 표본에서 속도와 도착·정지를 확인하고 Home과 P1을 따로 판단합니다. P1 실측은 8/5에서 최고 44.25 mm/s, 12/5에서 68.88 mm/s였고 출발 자세가 달랐습니다. 16/5의 약 92 mm/s는 후자 경로의 비례 추정이며, 16/5 및 17.5/5의 이동 속도 실측은 없습니다. 후속 실물 Trace에서 5/5 Home 두 건의 표본 최고 TCP 속도는 29.05·27.45 mm/s, 작업 시작 자세로 진입한 한 건은 8.08 mm/s였습니다. 100 mm/s 운용 설정은 미확정입니다. [후속 현장 Trace](../../tmp/act/tracking-stall.9e0cttqb/trace.json) 속도 시험은 수집을 시작하기 위한 선행 조건이 아닙니다.
 
 ### 이전 RGB Recorder · ACK 기준 병진 비교
 

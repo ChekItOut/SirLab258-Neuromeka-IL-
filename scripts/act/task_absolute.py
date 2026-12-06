@@ -185,6 +185,30 @@ def _ack(response, command, *, read=False):
     return response
 
 
+def record_joint_action(sdk, controller, collector, robot_id, requested_tcp, last_acked_q, *,
+                        vel_ratio, acc_ratio, release_trace=None):
+    """Resolve one buffered Recorder request and return the next seed only after MoveTeleJ ACK."""
+    seed = collector.traj[f"q_{robot_id}"][-1] if last_acked_q is None else last_acked_q
+    started_at = monotonic()
+    q_wire, applied_tcp = controller.command(seed, requested_tcp)
+    sent_at = monotonic()
+    reply = None
+    try:
+        reply = sdk.movetelej_abs(jpos=q_wire.tolist(), vel_ratio=vel_ratio, acc_ratio=acc_ratio)
+    finally:
+        if release_trace is not None:
+            received_at = monotonic() if reply is not None else None
+            release_trace.record_send(sent_at, received_at, applied_tcp, reply,
+                                      requested_tcp=requested_tcp, joint_target=q_wire, solve_s=sent_at - started_at)
+    _ack(reply, "MoveTeleJ")
+    # The official Collector appended the requested TCP before sending the arm command.
+    collector.traj[f"tele_abs_control_{robot_id}"][-1] = applied_tcp.copy()
+    xbox = collector.device[robot_id]
+    if xbox.translation_reference == "measured_tcp":
+        xbox.last_acked_xyz = applied_tcp[:3].copy()
+    return q_wire
+
+
 @contextmanager
 def guarded_xbox_scheduler(config, *, robot, xbox, mark7, limits, lock_path, camera=None, release_trace=None,
                            recording_timing=None):

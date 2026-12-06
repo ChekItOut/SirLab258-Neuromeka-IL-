@@ -87,12 +87,19 @@ class ReleaseTrace:
         self._last_sample = sample
         self._input = sample, translation, rotation
 
-    def record_send(self, sent_at, received_at, target, reply, *, teleop=None):
+    def record_send(self, sent_at, received_at, target, reply, *, teleop=None,
+                    requested_tcp=None, joint_target=None, solve_s=None):
         self._frame_count += 1
         if received_at is not None and str(reply.get("response", reply).get("code")) == "0":
             self._acked_count += 1
+        joint = None
+        if joint_target is not None:
+            # The Collector may reuse the requested pose after sending. Keep the exact attempt.
+            joint = (np.array(requested_tcp, copy=True), np.array(joint_target, dtype=np.float32, copy=True),
+                     float(solve_s))
+            target = np.array(target, copy=True)
         self._frames.append((self._episode, self._frame_count, self._observation, self._input,
-                             sent_at, received_at, target, reply, teleop))
+                             sent_at, received_at, target, reply, teleop, joint))
 
     def observe_motion(self, at, phase, status):
         self._motion.append({"observed_at_s": at, "phase": phase, **{
@@ -143,7 +150,9 @@ class ReleaseTrace:
             "clock": "host monotonic seconds; input timestamp is the evdev query start",
             "host_clock": self._clock_anchor,
             "end_host_clock": host_clock_anchor(),
-            "scope": "recording frames with a MoveTeleL attempt; excludes Soft Stop",
+            "scope": ("recording frames with a MoveTeleJ attempt; excludes Soft Stop"
+                      if any("target_joints_deg" in row for row in frames)
+                      else "recording frames with a MoveTeleL attempt; excludes Soft Stop"),
             "profile": self._profile,
             "collection_attempts": list(self._attempts),
             "motion_reads": list(self._motion),
@@ -169,7 +178,7 @@ class ReleaseTrace:
         for _, episode_frames in groupby(self._frames, key=lambda frame: frame[0]):
             previous = accepted = None
             last_change_at = fixed_at = last_reply_at = None
-            for episode, number, observation, inputs, sent_at, received_at, target, reply, teleop in episode_frames:
+            for episode, number, observation, inputs, sent_at, received_at, target, reply, teleop, joint in episode_frames:
                 started_at, requested_at, observed_at, pose, joints, op_state = observation
                 sample, translation, rotation = inputs
                 status = {} if reply is None else reply.get("response", reply)
@@ -215,6 +224,10 @@ class ReleaseTrace:
                     "position_error_mm": error_mm, "rotation_error_deg": error_deg,
                     "measured_step_mm": step_mm, "measured_step_deg": step_deg,
                 }
+                if joint is not None:
+                    requested_tcp, joint_target, solve_s = joint
+                    row.update(requested_tcp_mm_deg=requested_tcp.tolist(), target_joints_deg=joint_target.tolist(),
+                               solve_s=solve_s, acked=success)
                 frames.append(row)
                 previous = row
                 if received_at is not None:

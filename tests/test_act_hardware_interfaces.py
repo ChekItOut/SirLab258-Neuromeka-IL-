@@ -113,6 +113,40 @@ class XboxTests(unittest.TestCase):
         self.assertAlmostEqual(np.linalg.norm(np.array(result[:3]) - pose[:3]), 5.0)
         np.testing.assert_allclose(np.array(result[3:]) - pose[3:], np.rad2deg(0.025) / np.sqrt(3), atol=1e-5)
 
+    def test_joint_actions_follow_xbox_xyz_all_rotations_and_hold_user_tilt(self):
+        from scripts.act.joint_teleop import JointTeleop
+        from test_act_ik_precheck import LIMITS, MODEL
+        from tools.diagnostics.release_trace import _pose_delta
+
+        arm = JointTeleop(MODEL, LIMITS)
+        q = np.array([43.85, 22.96, -137.34, 66.74, 48.94, 123.71])
+        measured = arm.pose(q)
+        self.xbox.translation_reference = "measured_tcp"
+        self.xbox.max_target_step_mm = self.xbox.max_pos_speed * self.xbox.control_dt * 1000.
+        self.start(measured)
+        initial = measured
+        # Roll, pitch, yaw, then translate on three axes without a rotation input.
+        for axis in (5, 6, 4, 1, 0, 2):
+            axes = list(NEUTRAL)
+            axes[axis] = .5 if axis not in (5, 6) else 1.
+            request = self.poll(axes, pose=measured)["control"]
+            q, measured = arm.command(q, request)
+            self.xbox.last_acked_xyz = measured[:3]
+            pos_error, rot_error = _pose_delta(request, measured)
+            self.assertLess(pos_error, .001)
+            self.assertLess(rot_error, .001)
+            if axis == 4:
+                tilted = measured.copy()
+                self.assertGreater(_pose_delta(initial, tilted)[1], .2)
+            if axis in (1, 0, 2):
+                self.assertLess(_pose_delta(tilted, measured)[1], .001)
+        for _ in range(3):
+            neutral = self.poll(pose=measured)["control"]
+            q_next, held = arm.command(q, neutral)
+            np.testing.assert_allclose(q_next, q, atol=.0001, rtol=0.)
+            self.assertLess(_pose_delta(held, tilted)[1], .001)
+            q, measured = q_next, held
+
     def test_compound_rotation_stays_within_budget_after_accumulating_pitch(self):
         self.xbox.max_pos_speed = 0.2
         self.start()

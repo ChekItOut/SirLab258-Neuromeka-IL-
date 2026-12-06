@@ -63,3 +63,60 @@ class IKTests(unittest.TestCase):
         pose = self.pose(singular)
         with self.assertRaisesRegex(ValueError, "singular"):
             self.ik.adjust(singular, pose, pose, pose, .05)
+
+
+class JointTeleopTests(unittest.TestCase):
+    def setUp(self):
+        from scripts.act.joint_teleop import JointTeleop
+
+        self.ik = JointTeleop(MODEL, LIMITS)
+        # record-check.hsnNPxKf frame 1: offline GA12 ForwardKinematics response.
+        self.q = np.array([-44.06657, 21.526667, -137.10506, 114.03988, -49.61132, 55.97208])
+        self.sdk = np.array([333.76273, -3.4566042, 416.77856, 90.740395, -90.50932, 89.268196])
+
+    def test_recorded_sdk_pose_and_reference_chart_at_gimbal_lock(self):
+        pose = self.ik.pose(self.q, reference_tcp=self.sdk)
+        np.testing.assert_allclose(pose, self.sdk, atol=.0003)
+        for pitch in (-90., 90.):
+            reference = np.array([2., 3., 4., 420., pitch, -185.])
+            rotation = rpy_matrix(np.deg2rad(reference[3:]))
+            emitted = _pose_values(reference[:3]/1000., rotation, reference)
+            np.testing.assert_allclose(emitted, reference, atol=1e-9)
+
+    def test_mixed_xyz_rotation_and_neutral_on_the_same_branch(self):
+        pose = self.ik.pose(self.q, self.sdk)
+        np.testing.assert_array_equal(self.ik.solve(self.q, pose), self.q)
+        joint = self.q.copy()
+        for _ in range(10):
+            goal = pose + np.array([.2, .6, .1, .3, -.1, .2])
+            result = self.ik.solve(joint, goal)
+            got = self.ik.pose(result, goal)
+            np.testing.assert_allclose(got[:3], goal[:3], atol=3e-6)
+            np.testing.assert_allclose(rpy_matrix(np.deg2rad(got[3:])),
+                                       rpy_matrix(np.deg2rad(goal[3:])), atol=3e-9)
+            self.assertLess(np.max(np.abs(result-joint)), 1.)
+            joint, pose = result, goal
+
+    def test_wrist_near_observed_stall_and_registered_joint_limit(self):
+        self.q[3] = 165.906
+        desired = self.q.copy()
+        desired[3] += .3
+        np.testing.assert_allclose(self.ik.solve(self.q, self.ik.pose(desired)), desired, atol=1e-6)
+        self.q[3] = 174.99
+        desired[3] = 175.
+        np.testing.assert_allclose(self.ik.solve(self.q, self.ik.pose(desired)), desired, atol=1e-6)
+        desired[3] = 175.1
+        with self.assertRaisesRegex(ValueError, "joint limits"):
+            self.ik.solve(self.q, self.ik.pose(desired))
+
+    def test_recorded_yaw_turn_exhausts_seed_branch(self):
+        # tracking-stall.9e0cttqb frames 998–999. At fixed XYZ the local
+        # inverse branch folds halfway through the last 0.48-degree yaw step.
+        seed = np.array([26.47319, 6.90441, -91.15328, 138.71548, 7.62638, 41.53970])
+        goal = np.array([426.59796, 339.85388, 661.6961, -89.37186, -89.49204, -68.69675059])
+        partial = goal.copy()
+        partial[5] -= .48164308 / 2
+        result = self.ik.solve(seed, partial)
+        np.testing.assert_allclose(self.ik.pose(result, partial), partial, atol=1e-5)
+        with self.assertRaises(ValueError):
+            self.ik.solve(seed, goal)

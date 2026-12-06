@@ -144,7 +144,93 @@ def check_motion(ip, path, share_code, config_path, trace_path=None):
             print(f"Release trace saved to {trace_path}", flush=True)
 
 
+def replay_joint_targets(trace_path, model_path, held_frames=None):
+    """Replay recorded goals with ideal joint tracking, without constructing any device."""
+    from itertools import groupby
+
+    import numpy as np
+    from scripts.act.joint_teleop import JointTeleop
+    from tools.diagnostics.release_trace import _pose_delta
+
+    calibration = json.loads(model_path.read_text())
+    arm = JointTeleop(calibration["get_kinematics_params"]["mdh"], calibration["get_safety_limits"])
+    trace = json.loads(trace_path.read_text())
+    period = trace["profile"]["control_dt_s"]
+    rows = trace["frames"]
+    if held_frames:
+        if len({r["episode"] for r in rows}) != 1 or trace["profile"].get("translation_reference") != "measured_tcp":
+            raise ValueError("Held-input replay requires one measured_tcp episode")
+        first, last = held_frames
+        rows = [r for r in rows if first <= r["frame"] <= last]
+        if ([r["frame"] for r in rows] != list(range(first, last + 1)) or not rows
+                or any(not np.any(r["translation_input"]) or np.any(r["rotation_input"]) for r in rows)):
+            raise ValueError("Select consecutive frames with translation and no rotation input")
+    if not rows:
+        raise ValueError("Trace has no command frames")
+    episodes = []
+    for episode, stream in groupby(rows, key=lambda r: r["episode"]):
+        samples = list(stream)
+        seed = np.array(samples[0]["measured_joints_deg"], dtype=float)
+        initial_pose = arm.pose(seed)
+        applied = initial_pose.copy()
+        path, errors, durations, intervals = [seed], [], [], []
+        step_speeds, steps = [], []
+        result = {"episode": episode, "input_frames": len(samples)}
+        for row in samples:
+            if str(row["sdk_code"]) != "0":
+                result["end_reason"] = f'Original SDK command unconfirmed at frame {row["frame"]}'
+                break
+            request = np.array(row.get("requested_tcp_mm_deg", row["target_tcp_mm_deg"]), dtype=float)
+            if held_frames:
+                delta = request[:3] - row["measured_tcp_mm_deg"][:3]
+                request[:3] = applied[:3] + delta
+            start = monotonic()
+            try:
+                q_wire, next_pose = arm.command(path[-1], request)
+            except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+                result.update(first_unsolved_frame=row["frame"], end_reason=str(exc))
+                break
+            durations.append(1000 * (monotonic() - start))
+            step_speeds.append(np.abs(q_wire - path[-1]) / period)
+            steps.append(_pose_delta(applied, next_pose))
+            applied = next_pose
+            path.append(q_wire)
+            errors.append(_pose_delta(applied, request))
+            if row.get("frame_interval_s") is not None:
+                intervals.append(1000 * row["frame_interval_s"])
+        joints = np.array(path)
+        result.update(solved_frames=len(errors), modeled_xyz_change_mm=(applied[:3] - initial_pose[:3]).tolist(),
+                      q_min_deg=joints.min(axis=0).tolist(), q_max_deg=joints.max(axis=0).tolist())
+        if errors:
+            result.update(max_request_fk_error_mm_deg=np.max(errors, axis=0).tolist(),
+                          max_applied_tcp_step_mm_deg=np.max(steps, axis=0).tolist(),
+                          peak_command_deg_s_at_nominal_period=np.max(step_speeds, axis=0).tolist(),
+                          prepare_ms_p50_p95_max=np.percentile(durations, [50, 95, 100]).tolist())
+        if intervals:
+            result["original_frame_ms_p50_p95"] = np.percentile(intervals, [50, 95]).tolist()
+        if held_frames:
+            result["whole_segment_requested_xyz_mm"] = np.sum(
+                [np.subtract(r["target_tcp_mm_deg"][:3], r["measured_tcp_mm_deg"][:3]) for r in samples],
+                axis=0).tolist()
+        episodes.append(result)
+    return {"trace": str(trace_path), "nominal_period_s": period,
+            "input": "measured-relative increments" if held_frames else "absolute recorded TCP goals",
+            "tracking_assumption": "previous float32 joint command attained instantly",
+            "episodes": episodes}
+
+
 def main():
+    if sys.argv[1:2] == ["replay-joint"]:
+        replay = argparse.ArgumentParser(prog="act replay-joint", description=replay_joint_targets.__doc__)
+        replay.add_argument("trace", type=Path)
+        replay.add_argument("--kinematics", type=Path, default=Path(__file__).resolve().parents[2] /
+                            "tmp/act/ga12-investigation-kinematics.json", help="saved controller MDH and joint bounds")
+        replay.add_argument("--held-frames", type=int, nargs=2, metavar=("FIRST", "LAST"),
+                            help="reapply measured-relative translation increments from the predicted TCP")
+        args = replay.parse_args(sys.argv[2:])
+        print(json.dumps(replay_joint_targets(args.trace, args.kinematics, args.held_frames),
+                         indent=2, allow_nan=False))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--sdk-status", action="store_true", help="read-only IndyDCP3 status")
