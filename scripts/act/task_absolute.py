@@ -236,6 +236,11 @@ class _GuardedScheduler(DataCollectionScheduler):
         (arm,) = robot.values()
         self.xbox, self.limits = xbox, limits
         self._joint_controller = joint_controller
+        self._use_qp = False
+        if joint_controller is not None:
+            from .joint_teleop import IncrementalJointQP
+            self._use_qp = isinstance(joint_controller, IncrementalJointQP)
+        self._last_requested_tcp = None
         self._method = (control_msgs.TELE_TASK_ABSOLUTE if joint_controller is None
                         else control_msgs.TELE_JOINT_ABSOLUTE)
         self._mode_name = "Task Absolute" if joint_controller is None else "Joint Absolute"
@@ -533,6 +538,7 @@ class _GuardedScheduler(DataCollectionScheduler):
             self.phase = "armed"
             self.stop_confirmed = False
             self._last_target = self._last_joint_target = self._sent_at = None
+            self._last_requested_tcp = None
             return True
         except BaseException as exc:
             failed_at = monotonic() if self._arm_request_at is not None else None
@@ -592,7 +598,11 @@ class _GuardedScheduler(DataCollectionScheduler):
             return self._step_error(self.limits.pose(pose), previous)
 
         try:
-            q_wire, applied_tcp = controller.command(seed, requested_tcp, step_error=step_error)
+            if self._use_qp:
+                q_wire, applied_tcp = controller.command(seed, requested_tcp, measured_q_deg=state["q"],
+                                                         measured_tcp_mm_deg=state["p"], step_error=step_error)
+            else:
+                q_wire, applied_tcp = controller.command(seed, requested_tcp, step_error=step_error)
         except NoContinuousIK as exc:
             if self._last_joint_target is None:
                 raise
@@ -640,7 +650,16 @@ class _GuardedScheduler(DataCollectionScheduler):
             previous = self._last_target
             if previous is None:
                 previous = self.limits.pose(self.get_robot_data()["p"])
-            if error := self._step_error(requested, previous):
+            request_origin = previous
+            if self._use_qp and self._last_requested_tcp is not None:
+                # The operator's absolute orientation and latched XYZ can have a
+                # persistent residual. Check their INPUT increment here. Changing
+                # measured-TCP XYZ is already rebased on the previous accepted XYZ.
+                request_origin = previous.copy()
+                request_origin[3:] = self._last_requested_tcp[3:]
+                if np.array_equal(requested[:3], self._last_requested_tcp[:3]):
+                    request_origin[:3] = self._last_requested_tcp[:3]
+            if error := self._step_error(requested, request_origin):
                 raise ValueError(error)
             if self._joint_controller is not None:
                 started = monotonic()
@@ -679,7 +698,9 @@ class _GuardedScheduler(DataCollectionScheduler):
             # The official Collector buffered the original request just before tele_move.
             self.data_collector.traj[f"tele_abs_control_{self.robot_ids[0]}"][-1] = self._last_target.copy()
             if first_neutral or hold_reason is not None:
-                self.xbox.reject_motion(self._last_target)
+                self.xbox.reject_motion(self._last_target, keep_previous_rotation=self._use_qp and not first_neutral)
+            if self._use_qp and hold_reason is None:
+                self._last_requested_tcp = (self._last_target if first_neutral else requested).copy()
         if self.xbox.translation_reference == "measured_tcp":
             self.xbox.last_acked_xyz = self._last_target[:3]
         if self._stall_detector is not None and not self._soft_stopping:
@@ -762,7 +783,7 @@ class _GuardedScheduler(DataCollectionScheduler):
         if self._release_trace is not None:
             self._release_trace.observe_frame(started_at, self._state_reply_at, observation[f"p_{robot_id}"],
                                               state.get("q", []), op_state=state["op_state"],
-                                              requested_at=self._state_request_at)
+                                              requested_at=self._state_request_at, qdes=state.get("qdes"))
         if self._stall_detector is not None:
             self._stall_evidence = self._stall_detector.observe(
                 state["p"], state.get("q"), requested_at=self._state_request_at, observed_at=self._state_reply_at,

@@ -1,4 +1,4 @@
-"""Indy7 FK and continuous full-pose inverse kinematics for direct SDK joint commands."""
+"""Indy7 FK and local Cartesian controllers for direct SDK joint commands."""
 
 from itertools import combinations
 
@@ -100,6 +100,20 @@ class Indy7Kinematics:
         p, r, _ = self._fk(np.deg2rad(_six(joints_deg)))
         return _pose_values(p, r, reference_tcp)
 
+    def _wire_joints(self, solution):
+        wire = np.asarray(solution, dtype=np.float32)
+        radians = np.deg2rad(wire.astype(float))
+        # A decimal controller limit can lie between adjacent float32 joint angles.
+        np.nextafter(wire, np.float32(np.inf), out=wire, where=radians < self.low)
+        np.nextafter(wire, np.float32(-np.inf), out=wire, where=radians > self.high)
+        return wire
+
+    def _seed_radians(self, seed_deg):
+        q = np.deg2rad(seed_deg)
+        if np.any(q < self.low) or np.any(q > self.high):
+            raise ValueError("Local IK seed outside controller joint limits")
+        return q
+
 
 class JointTeleop(Indy7Kinematics):
     """Follow absolute XYZ and SO(3) on the local inverse branch of an accepted joint pose."""
@@ -112,11 +126,7 @@ class JointTeleop(Indy7Kinematics):
         bracketing the same solved joint angles. No additional IK or SDK request is needed.
         """
         solution = self.solve(seed_q_deg, requested_tcp_mm_deg)
-        wire = np.asarray(solution, dtype=np.float32)
-        radians = np.deg2rad(wire.astype(float))
-        # A decimal controller limit can lie between adjacent float32 joint angles.
-        np.nextafter(wire, np.float32(np.inf), out=wire, where=radians < self.low)
-        np.nextafter(wire, np.float32(-np.inf), out=wire, where=radians > self.high)
+        wire = self._wire_joints(solution)
         q_wire = wire.astype(float)
         pose = self.pose(q_wire, reference_tcp=requested_tcp_mm_deg)
         error = step_error(pose) if step_error is not None else None
@@ -165,9 +175,7 @@ class JointTeleop(Indy7Kinematics):
         """
         seed = _six(seed_q_deg)
         target = _six(requested_tcp_mm_deg)
-        q = np.deg2rad(seed)
-        if np.any(q < self.low) or np.any(q > self.high):
-            raise ValueError("Local IK seed outside controller joint limits")
+        q = self._seed_radians(seed)
         position, rotation, jac = self._fk(q)
         translation = target[:3] / 1000. - position
         turn = _rotvec(rpy_matrix(np.deg2rad(target[3:])) @ rotation.T)
@@ -187,3 +195,123 @@ class JointTeleop(Indy7Kinematics):
                 if np.linalg.matrix_rank(jac) == 6:
                     branch = np.linalg.slogdet(jac)[0]
         return np.rad2deg(q)
+
+
+def _box_quadratic(hessian, rhs, lower, upper):
+    """Minimise 0.5*x'H*x - rhs'x in a box for the six-joint positive-definite QP."""
+    x = np.linalg.solve(hessian, rhs)
+    if np.all((lower <= x) & (x <= upper)):
+        return x
+    x = np.clip(x, lower, upper)
+    active = (x == upper).astype(int) - (x == lower).astype(int)
+    tolerance = 64 * np.finfo(float).eps * (1 + np.linalg.norm(rhs))
+    # Feasible active-set Newton method. A bound is released if its multiplier
+    # has the wrong sign. There are at most 3**6 distinct free/lower/upper sets.
+    for _ in range(3 ** len(x)):
+        free = active == 0
+        trial = x.copy()
+        if np.any(free):
+            trial[free] += np.linalg.solve(hessian[np.ix_(free, free)], (rhs - hessian @ x)[free])
+        crossing = np.flatnonzero(free & ((trial < lower) | (trial > upper)))
+        if crossing.size:
+            step = trial - x
+            boundary = np.where(step[crossing] > 0, upper[crossing], lower[crossing])
+            fractions = (boundary - x[crossing]) / step[crossing]
+            hit = np.argmin(fractions)
+            index = crossing[hit]
+            x = np.clip(x + fractions[hit] * step, lower, upper)
+            x[index] = boundary[hit]
+            active[index] = 1 if step[index] > 0 else -1
+            continue
+        x = trial
+        violation = active * (hessian @ x - rhs)
+        index = np.argmax(violation)
+        if violation[index] <= tolerance:
+            return x
+        active[index] = 0
+    raise NoContinuousIK("Joint increment QP did not converge")
+
+
+class IncrementalJointQP(Indy7Kinematics):
+    """One measured-state joint step towards an absolute Cartesian action."""
+
+    # Rotation and joint-motion weights in metres/radian. A rotation about
+    # base Z preserves inclination; base X/Y error is weighted more strongly.
+    # All three compare with the user's requested attitude, including any tilt.
+    tilt_weight = .36
+    yaw_weight = .25
+    joint_weight = .008
+    range_weight = 16.
+
+    def __init__(self, mdh, safety, *, max_translation_mm, max_rotation_deg):
+        super().__init__(mdh, safety)
+        self.max_translation = max_translation_mm / 1000.
+        self.max_rotation = np.deg2rad(max_rotation_deg)
+        self.midpoint = (self.high + self.low) / 2
+        self.half_range = (self.high - self.low) / 2
+
+    def command(self, seed_q_deg, requested_tcp_mm_deg, *, measured_q_deg,
+                measured_tcp_mm_deg, step_error=None):
+        """Return float32-wire joint positions and FK. The seed is the last ACK.
+
+        The feedback error uses the controller's observed TCP and the Jacobian
+        uses its measured joints. The optimum is a displacement from that sample:
+        a frozen observation and unchanged request cannot integrate joint motion.
+        """
+        seed = _six(seed_q_deg)
+        target = _six(requested_tcp_mm_deg)
+        observed = _six(measured_tcp_mm_deg)
+        q = np.deg2rad(_six(measured_q_deg))
+        goal_rotation = rpy_matrix(np.deg2rad(target[3:]))
+        ack_position, ack_rotation, ack_jac = self._fk(self._seed_radians(seed))
+        position = target[:3] / 1000.
+        # A held ACK is already the servo setpoint. This also preserves the
+        # initial neutral hold across SDK/MDH coordinate rounding differences.
+        if (np.max(np.abs(position - ack_position)) < 1e-9
+                and np.max(np.abs(ack_rotation - goal_rotation)) < 1e-9):
+            candidate = seed
+        else:
+            jac = ack_jac if np.array_equal(seed, measured_q_deg) else self._fk(q)[2]
+            error = np.r_[position - observed[:3] / 1000.,
+                          _rotvec(goal_rotation @ rpy_matrix(np.deg2rad(observed[3:])).T)]
+            # Advance only one existing TCP-rate period towards the absolute
+            # reference. A single scale retains the balance of translation and
+            # orientation when a persistent orientation error needs restoring.
+            error /= max(1., np.linalg.norm(error[:3]) / self.max_translation,
+                         np.linalg.norm(error[3:]) / self.max_rotation)
+            weights = np.array([1., 1., 1., self.tilt_weight, self.tilt_weight, self.yaw_weight])
+            weighted_jac = weights[:, None] * jac
+            # Working near either end costs more motion for the same task.
+            # This finite, symmetric cost applies to every axis. It exerts no
+            # centering torque at rest and introduces no extra joint boundary.
+            relative = (q - self.midpoint) / self.half_range
+            joint_cost = self.joint_weight * (1. + self.range_weight * relative**4)
+            hessian = weighted_jac.T @ weighted_jac + np.diag(joint_cost**2)
+            rhs = weighted_jac.T @ (weights * error)
+            delta = _box_quadratic(hessian, rhs, self.low - q, self.high - q)
+            candidate = np.rad2deg(q + delta)
+
+        def encode(joints):
+            wire = self._wire_joints(joints).astype(float)
+            return wire, self.pose(wire, reference_tcp=target)
+
+        wire, pose = encode(candidate)
+        error_reason = step_error(pose) if step_error is not None else None
+        if not error_reason:
+            return wire, pose
+        # Nonlinear FK, wire rounding or servo lag can put the new target beyond
+        # the last ACK's TCP budget. Find a feasible point on the same joint step.
+        best = encode(seed)
+        if hold_error := step_error(best[1]):
+            raise NoContinuousIK(hold_error)
+        lo, hi = 0., 1.
+        for _ in range(10):
+            fraction = (lo + hi) / 2
+            trial = encode(seed + fraction * (candidate - seed))
+            if step_error(trial[1]):
+                hi = fraction
+            else:
+                best, lo = trial, fraction
+        if lo == 0.:
+            raise NoContinuousIK(error_reason)
+        return best

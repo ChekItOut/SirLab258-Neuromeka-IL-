@@ -111,10 +111,11 @@ class TimedCamera:
 
 
 class RecordingTiming:
-    def __init__(self, directory, cameras, *, action_source=None):
+    def __init__(self, directory, cameras, *, action_source=None, joint_solver=None):
         self.directory = directory
         self.cameras = cameras
         self.action_source = action_source
+        self.joint_solver = joint_solver
         self.reset()
 
     def reset(self):
@@ -147,5 +148,7 @@ class RecordingTiming:
             metadata = {"episode": episode_id, "clock": "host monotonic seconds", "frames": self.rows}
             if self.action_source is not None:
                 metadata["action_source"] = self.action_source
+            if self.joint_solver is not None:
+                metadata["joint_solver"] = self.joint_solver
             json.dump(metadata, output, allow_nan=False)
         print(f"Timing saved to {path}", flush=True)

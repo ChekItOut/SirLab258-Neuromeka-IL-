@@ -78,9 +78,9 @@ class ReleaseTrace:
             "final_phase": phase, "error": error, "idle_stop_confirmed": stop_confirmed,
         })
 
-    def observe_frame(self, started_at, observed_at, pose, joints, *, op_state=None, requested_at=None):
+    def observe_frame(self, started_at, observed_at, pose, joints, *, op_state=None, requested_at=None, qdes=None):
         self._observed_count += 1
-        self._observation = started_at, requested_at, observed_at, pose, joints, op_state
+        self._observation = started_at, requested_at, observed_at, pose, joints, op_state, qdes
         self._input = None, None, None
 
     def observe_input(self, sample, translation, rotation):
@@ -179,7 +179,7 @@ class ReleaseTrace:
             previous = accepted = None
             last_change_at = fixed_at = last_reply_at = None
             for episode, number, observation, inputs, sent_at, received_at, target, reply, teleop, joint in episode_frames:
-                started_at, requested_at, observed_at, pose, joints, op_state = observation
+                started_at, requested_at, observed_at, pose, joints, op_state, qdes = observation
                 sample, translation, rotation = inputs
                 status = {} if reply is None else reply.get("response", reply)
                 success = received_at is not None and str(status.get("code")) == "0"
@@ -227,6 +227,7 @@ class ReleaseTrace:
                 if joint is not None:
                     requested_tcp, joint_target, solve_s, hold_reason = joint
                     row.update(requested_tcp_mm_deg=requested_tcp.tolist(), target_joints_deg=joint_target.tolist(),
+                               controller_qdes_deg=list(qdes) if qdes is not None else None,
                                solve_s=solve_s, acked=success)
                     if hold_reason is not None:
                         row["ik_hold_reason"] = hold_reason

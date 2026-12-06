@@ -152,11 +152,14 @@ class TaskAbsoluteTests(unittest.TestCase):
                                                lock_path=self.tmp / "test.lock", camera={"wrist": self.camera},
                                                release_trace=release_trace, joint_controller=joint_controller)
 
-    def joint_fixture(self, *, j4=120.):
-        from scripts.act.joint_teleop import JointTeleop
+    def joint_fixture(self, *, j4=120., qp=False):
+        from scripts.act.joint_teleop import IncrementalJointQP, JointTeleop
         from test_act_ik_precheck import MODEL, LIMITS
 
-        model = JointTeleop(MODEL, LIMITS)
+        dt = self.config.robot_config.control_dt
+        model = (IncrementalJointQP(MODEL, LIMITS, max_translation_mm=self.limits.linear_mm_s * dt,
+                                    max_rotation_deg=self.limits.angular_deg_s * dt)
+                 if qp else JointTeleop(MODEL, LIMITS))
         self.rpc.joints = [-10.71, -20.91, -120.74, j4, -52.4, 9.43]
         self.rpc.tcp = model.pose(self.rpc.joints).tolist()
         self.rpc.method = control_msgs.TELE_JOINT_ABSOLUTE
@@ -1664,7 +1667,8 @@ class TaskAbsoluteTests(unittest.TestCase):
         q = np.array([.123456789, 2., 3., 4., 5., 6.], dtype=np.float32)
         for tick, (mm, reply) in enumerate(((1., {"code": "0"}), (2., {"code": "9"}), (3., None))):
             fk_pose = measured + [mm, 0., 0., 0., 0., 0.]
-            trace.observe_frame(tick, tick + .001, measured, [0.] * 6, requested_at=tick)
+            trace.observe_frame(tick, tick + .001, measured, [0.] * 6, requested_at=tick,
+                                qdes=None if tick == 0 else [float(tick)] * 6)
             trace.record_send(tick + .002, None if reply is None else tick + .003, fk_pose, reply,
                               requested_tcp=requested, joint_target=q, solve_s=.0007)
         requested[0] = q[0] = fk_pose[0] = -1.
@@ -1674,6 +1678,7 @@ class TaskAbsoluteTests(unittest.TestCase):
         frames = report["frames"]
         self.assertEqual([row["acked"] for row in frames], [True, False, False])
         self.assertEqual([row["sdk_code"] for row in frames], ["0", "9", None])
+        self.assertEqual([row["controller_qdes_deg"] for row in frames], [None, [1.] * 6, [2.] * 6])
         self.assertEqual([row["target_tcp_mm_deg"][0] for row in frames], [101., 102., 103.])
         self.assertEqual([row["position_error_mm"] for row in frames], [None, 1., 1.])
         for row in frames:
@@ -1684,12 +1689,17 @@ class TaskAbsoluteTests(unittest.TestCase):
         self.assertEqual(report["collection_attempts"][0]["accepted_moves"], 1)
 
     def test_joint_sdk_ack_fk_roundtrips_through_rgb_hdf5_and_act_preprocessing(self):
+        self.check_joint_recording(self.joint_fixture(), "exact_ik")
+
+    def test_qp_ack_fk_roundtrips_through_rgb_hdf5_and_act_preprocessing(self):
+        self.check_joint_recording(self.joint_fixture(j4=175., qp=True), "incremental_qp")
+
+    def check_joint_recording(self, model, solver):
         from scripts.act.collect import collection_config
         from scripts.act.dataset import CAMERAS, TASK, validate
         from scripts.act.recording_timing import RecordingTiming
         from tools.diagnostics.release_trace import ReleaseTrace
 
-        model = self.joint_fixture()
         cameras = {
             name: Mock(_thread_running=True, get_all=Mock(return_value={
                 "rgb": np.full((480, 640, 3), index, np.uint8), "intrinsics": np.eye(3),
@@ -1698,7 +1708,8 @@ class TaskAbsoluteTests(unittest.TestCase):
         train = self.tmp / "train"
         for camera in cameras.values():
             camera.last_read = None
-        timing = RecordingTiming(train / "timing", cameras, action_source="fk_of_acked_move_tele_j")
+        timing = RecordingTiming(train / "timing", cameras, action_source="fk_of_acked_move_tele_j",
+                                 joint_solver=solver)
         timing.directory.mkdir(parents=True)
         trace = ReleaseTrace()
         with self.task.guarded_xbox_scheduler(
@@ -1722,6 +1733,9 @@ class TaskAbsoluteTests(unittest.TestCase):
         wire = [(request, deadline) for name, request, deadline in self.rpc.calls if name == "MoveTeleJ"]
         self.assertGreater(len(wire), len(trace_rows))
         self.assertNotIn("MoveTeleL", self.rpc.sent)
+        move_indices = [i for i, (name, _, _) in enumerate(self.rpc.calls) if name == "MoveTeleJ"]
+        self.assertEqual([name for name, _, _ in self.rpc.calls[move_indices[0]+1:move_indices[1]]],
+                         ["GetControlData", "GetTeleOpState"])
         self.assertTrue(all(request == wire[1][0] for request, _ in wire[2:]))  # Exact Soft Stop resend.
         self.assertGreater(self.transport.write.call_count, 0)
         expected = []
@@ -1735,7 +1749,13 @@ class TaskAbsoluteTests(unittest.TestCase):
             expected.append(model.pose(request.jpos, reference_tcp=frame["requested_tcp_mm_deg"]))
         expected = np.array(expected, dtype=np.float32)
         self.assertEqual(len(validate(train)), 1)
-        self.assertEqual(json.loads((train / "timing/0.json").read_text())["action_source"], "fk_of_acked_move_tele_j")
+        metadata = json.loads((train / "timing/0.json").read_text())
+        self.assertEqual(metadata["action_source"], "fk_of_acked_move_tele_j")
+        self.assertEqual(metadata["joint_solver"], solver)
+        if solver == "incremental_qp":
+            # At J4's surveyed upper bound the applied pose differs from the raw Xbox request.
+            self.assertGreater(np.linalg.norm(np.subtract(trace_rows[-1]["requested_tcp_mm_deg"][:3],
+                                                          expected[-1, :3])), 1e-3)
         with h5py.File(train / "data" / TASK / "0.h5") as raw:
             sample = {key: value[:] for key, value in raw.items()}
         np.testing.assert_array_equal(sample["tele_abs_control_0"], expected)
@@ -1761,6 +1781,44 @@ class TaskAbsoluteTests(unittest.TestCase):
         event = self.check_tracking_stall_stops_episode(joint_controller=self.joint_fixture())
         self.assertEqual(event["readback"]["method"], control_msgs.TELE_JOINT_ABSOLUTE)
 
+    def test_qp_acknowledged_stationary_tracking_uses_existing_stall_fault(self):
+        event = self.check_tracking_stall_stops_episode(joint_controller=self.joint_fixture(qp=True))
+        self.assertEqual(event["readback"]["method"], control_msgs.TELE_JOINT_ABSOLUTE)
+
+    def test_qp_retains_the_requested_tilt_while_feedback_catches_up(self):
+        from tools.diagnostics.release_trace import ReleaseTrace, _pose_delta
+
+        model = self.joint_fixture(qp=True)
+        trace = ReleaseTrace()
+        moves = 0
+
+        def follow_after_release():
+            nonlocal moves
+            moves += 1
+            if moves > 13:
+                self.rpc.joints = list(self.rpc.calls[-1][1].jpos)
+                self.rpc.tcp = model.pose(self.rpc.joints).tolist()
+            return common_msgs.Response(code=0)
+
+        self.rpc.fail["MoveTeleJ"] = follow_after_release
+        tilt = XboxSample(1., (0., 0., 0., 0., 0., 1., 0.))
+        neutral = XboxSample(1., NEUTRAL)
+        with self.open_session(joint_controller=model, release_trace=trace) as session:
+            self.arm(session)
+            self.assertTrue(self.episode(session, *([tilt] * 12), *([neutral] * 40),
+                                         XboxSample(1., NEUTRAL, record=True)), session.error)
+        rows = trace.save(self.tmp / "tilt.json")["frames"]
+        reference = rows[12]["requested_tcp_mm_deg"]
+        budget = self.limits.angular_deg_s * self.config.robot_config.control_dt
+        self.assertGreater(_pose_delta(reference, rows[12]["target_tcp_mm_deg"])[1], budget)
+        for previous, row in zip(rows, rows[1:]):
+            self.assertTrue(row["acked"])
+            self.assertLessEqual(_pose_delta(previous["target_tcp_mm_deg"], row["target_tcp_mm_deg"])[1],
+                                 budget + 1e-5)
+        for row in rows[13:]:
+            self.assertLess(_pose_delta(reference, row["requested_tcp_mm_deg"])[1], 1e-5)
+        self.assertLess(_pose_delta(reference, rows[-1]["target_tcp_mm_deg"])[1], .05)
+
     def test_joint_full_speed_step_survives_wire_rounding_at_work_start(self):
         from tools.diagnostics.release_trace import ReleaseTrace
 
@@ -1782,7 +1840,12 @@ class TaskAbsoluteTests(unittest.TestCase):
         self.assertLessEqual(np.linalg.norm(delta), 10. + 1e-8)
 
     def test_joint_neutral_remains_at_measured_q_after_first_ack(self):
-        model = self.joint_fixture()
+        self.check_initial_neutral_hold(self.joint_fixture())
+
+    def test_qp_neutral_remains_at_measured_q_after_first_ack(self):
+        self.check_initial_neutral_hold(self.joint_fixture(qp=True))
+
+    def check_initial_neutral_hold(self, model):
         self.rpc.tcp[0] += .25
         self.rpc.tcp[3] += .08
         seed = np.asarray(self.rpc.joints, dtype=np.float32)

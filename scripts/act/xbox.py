@@ -417,8 +417,8 @@ class XboxDevice(BaseDevice):
                                                  limits.rotation_start_deg, limits.rotation_full_deg)
         return translation_step, rotation_step
 
-    def reject_motion(self, acked_pose):
-        """Discard the unsent Xbox increment and resume from the ACKed TCP on the next sample."""
+    def reject_motion(self, acked_pose, *, keep_previous_rotation=False):
+        """Discard this Xbox increment, optionally preserving the prior absolute rotation request."""
         pose = np.asarray(acked_pose, dtype=float)
         transform = self.transform
         self.last_acked_xyz = pose[:3].copy()
@@ -430,12 +430,15 @@ class XboxDevice(BaseDevice):
         transform.init_robot_end.pos = self.last_acked_xyz.copy()
 
         # Keep the accumulated Euler chart and therefore the joystick axes after
-        # undoing this one delta (including offsets beyond ±90°). Anchor the
-        # resulting rotation to the FK of the acknowledged float32 joint goal.
+        # undoing this one delta, including offsets beyond ±90°.
         if self._rotation_step is not None:
             self._offset[3:] -= self._rotation_step
             self._rotation_step = None
         transform.current_device.rot = rpy_matrix(self._offset[3:])
+        if keep_previous_rotation:
+            # Incremental QP may have an accepted FK different from the absolute
+            # orientation request. Undo only this rejected stick increment.
+            return
         frame = transform.R_RV
         relative = frame @ transform.current_device.rot @ transform.init_device.rot.T @ frame.T
         transform.init_robot_end.rot = relative.T @ rpy_matrix(np.deg2rad(pose[3:]))
