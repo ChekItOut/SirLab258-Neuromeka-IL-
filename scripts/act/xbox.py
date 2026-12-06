@@ -468,7 +468,7 @@ class XboxDevice(BaseDevice):
                     if not (previous.grasp or sample.x or sample.y or sample.open or sample.share
                             or sample.record or sample.lb or sample.rb):
                         self._request = OperatorRequest.WORK_START
-                elif sample.y and not (previous.view and previous.y):
+                elif sample.y and not self.recording_active and not (previous.view and previous.y):
                     if self.operational_team:
                         self.begin_auto_arm_wait()
                     self._request = OperatorRequest.HOME

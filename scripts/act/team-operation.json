@@ -19,7 +19,7 @@
     "detect_tracking_stall": true,
     "home": {
       "joints_deg": [0.005221, 40.003174, -129.99664, 90.00087, 0.000435, 90.507],
-      "vel_ratio": 16.0,
+      "vel_ratio": 25.0,
       "acc_ratio": 5.0,
       "tolerance_deg": 0.5,
       "settle_s": 120.0

@@ -1015,7 +1015,7 @@ class _GuardedScheduler(DataCollectionScheduler):
                 self._raise_tracking_stall(None, {"op_state": state["op_state"]}, stopping=True)
             if returning_home:
                 self.home(request)
-                return request
+                return
         if toggle:
             if recording:
                 self.xbox.set_recording_active(False)
@@ -1044,7 +1044,6 @@ class _GuardedScheduler(DataCollectionScheduler):
                 or self._collection_triggered or self.shutdown):
             return False
         self._collection_triggered = True
-        ended_for_home = False
         try:
             if self.limits.detect_tracking_stall:
                 self._stall_detector = TrackingStallDetector(self.robot_config.control_dt)
@@ -1056,7 +1055,7 @@ class _GuardedScheduler(DataCollectionScheduler):
                 self.exec_start_movement()
                 while self._collection_triggered:
                     started = monotonic()
-                    ended_for_home = self._operational_tick() is OperatorRequest.HOME
+                    self._operational_tick()
                     if self._collection_triggered:
                         sleep(max(0., self.robot_config.control_dt - (monotonic() - started)))
             else:
@@ -1081,10 +1080,7 @@ class _GuardedScheduler(DataCollectionScheduler):
                                                    error=self.error, stop_confirmed=self.stop_confirmed)
             if not self.pending_episode:
                 if self.data_collector.traj_len:
-                    if ended_for_home:
-                        self.episode_result = f"{self.episode_result} Home 요청으로 녹화 중인 Episode를 폐기했습니다.".strip()
-                    else:
-                        self.episode_result = "Episode discarded before save."
+                    self.episode_result = "Episode discarded before save."
                 elif self._team is not None and self.phase == "disarmed" and self.xbox.recording_finished:
                     self.episode_result = "첫 관절 ACK 전에 종료했습니다. 기록된 Episode가 없습니다."
                     print(self.episode_result, flush=True)
@@ -1128,7 +1124,7 @@ class _GuardedScheduler(DataCollectionScheduler):
     def home(self, request=None):
         if not self.operational_team:
             return self._move_to_preset(request)
-        if request is not OperatorRequest.HOME:
+        if request is not OperatorRequest.HOME or self.xbox.recording_active:
             return False
         try:
             with self.xbox.watch_home_stop():

@@ -14,17 +14,17 @@
 | 오른쪽 스틱 좌우 / D-pad / 일반 X·Y | yaw / roll·pitch / J6 조그 |
 | View+LB / View+RB | 입력 속도 7.5 mm/s씩 감소 / 증가. 범위 7.5–150 mm/s |
 | A / B | Mark7 파지 / 개방 |
-| View+Y | TeleOp 정지·DISARM 확인 후 기존 Home으로 MoveJ |
+| View+Y | 녹화 전 또는 저장·폐기 완료 후, TeleOp 정지·DISARM을 확인하고 기존 Home으로 MoveJ |
 | View+X / View+A | 할당 없음 |
 | Menu / Share | 녹화 요청·종료 / 명시적 ARM·DISARM |
 
 1. 녹화 전에도 자유롭게 이동할 수 있다. Mark7에는 실제 개폐 센서가 없으므로 프로그램을 새로 열면 첫 시연에 맞는 그리퍼 상태를 A 또는 B로 한 번 지정한다. 기본 명령 상태는 개방이다.
 2. **Menu** 또는 GUI **녹화**는 그 주기의 실측 여섯 관절이 모두 기존 Home의 ±0.5° 이내면 녹화를 요청한다. 밖에서는 “Home Position으로 이동한 후 녹화를 시작하세요. (View+Y)”가 표시되고 텔레오프를 계속할 수 있다. View+Y로 도착하면 중립에서 자동 ARM한다. 녹화는 다시 Menu로 요청한다.
 3. 같은 ARM에서 이미 ACK된 관절 목표가 있으면 시작 프레임부터 그 목표의 FK를 기록할 수 있다. 아직 관절 ACK가 없다면 GUI에 **첫 관절 ACK 대기**가 표시된다. 실제 접근 입력으로 **녹화 중**이 표시된 뒤 학습할 파지·개방을 수행한다. 중립에서는 직전 Action을 유지하며 그리퍼 전환도 기록한다.
-4. 다시 **Menu**를 누르면 StopTeleOp 후 Idle·정지·빈 큐를 확인하고 저장·폐기를 기다린다. GUI 또는 터미널 `s/e`로 결정한다. 정상 처리 후에는 중립에서 자동 ARM한다. **Share**로 명시적으로 DISARM하면 이후 Home을 다녀와도 수동 Share ARM이 필요하다. 통신 장애·Fault에서는 재ARM하지 않는다. 녹화 중 View+Y를 누르면 현재 미저장 시연을 폐기하고 정지 후 Home을 요청한다.
-5. 첫 현장 확인은 여유를 확인한 기존 경로에서 진행한다. 중립 자동 ARM 시 정지 상태, 녹화 전 좌우 이동과 그리퍼, View+Y 도착·정지 및 16/5 속도를 확인한다. Home에서 짧은 Episode를 저장하고 `./scripts/bin/act dataset validate "$DATASET_ID"`를 통과하면 같은 세션으로 이어 수집한다. `--team-qp low`는 텔레오프 SDK만 0.10/0.5로 바꾸며 Home은 같은 16/5를 쓴다.
+4. **첫 관절 ACK 대기**와 **녹화 중**에는 View+Y를 눌러도 녹화가 계속된다. 다시 **Menu**를 눌러 정지·DISARM·빈 큐를 확인하고 GUI 또는 터미널 `s/e`로 저장하거나 폐기한다. 중립에서 자동 ARM한 뒤 View+Y를 새로 눌러 Home에 복귀한다. 이전에 누른 Home 요청은 이월되지 않는다. **Share**로 명시적으로 DISARM하면 이후 Home을 다녀와도 수동 Share ARM이 필요하다. 통신 장애·Fault에서는 재ARM하지 않는다.
+5. 첫 현장 확인은 여유를 확인한 기존 경로에서 진행한다. View+Y로 **25/5** Home의 실제 복귀 속도, 도착 및 정지를 확인한다. Home에서 짧은 Episode를 저장하고 `./scripts/bin/act dataset validate "$DATASET_ID"`를 통과하면 같은 세션으로 이어 수집한다. `--team-qp low`는 텔레오프 SDK만 0.10/0.5로 바꾸며 Home은 같은 25/5를 쓴다.
 
-**Home 설정 근거.** 기존 목표 관절과 도착 허용 오차를 유지하고 MoveJ 비율을 5/5에서 **16/5**로 올렸다. SDK 3.4.2.2의 MoveJ 속도·가속 비율 범위는 각각 0–100이다. 5/5 Home 두 건의 실측 최고 TCP 속도는 29.05·27.45 mm/s였다. 과거 P1 시험의 8/5는 44.25 mm/s, 12/5는 68.88 mm/s였고 경로가 달랐다. 16/5 Home의 실측 속도와 제동 거리는 현장에서 확인한다. Home 중 일반 조작은 소비하고 Share 중단, GUI 종료·Ctrl+C와 제조사 보호는 유지한다. 과거 작업 시작 자세에서 Home으로 직접 이탈하는 미승인 경로의 기존 잠금도 유지한다. [실측 Trace](../../tmp/act/tracking-stall.9e0cttqb/trace.json) · [SDK MoveJ](https://github.com/neuromeka-robotics/neuromeka-package/blob/develop/python/neuromeka/indydcp3_channels/_control.py)
+**Home 설정 근거.** 현장에서 16/5의 복귀가 느려 MoveJ 속도 비율을 25로 올렸다. 가속 비율 5, 기존 목표 관절과 도착 허용 오차는 그대로다. SDK 3.4.2.2의 MoveJ 속도·가속 비율 범위는 각각 0–100이다. 5/5 Home 두 건의 실측 최고 TCP 속도는 29.05·27.45 mm/s였다. 과거 P1 시험의 8/5는 44.25 mm/s, 12/5는 68.88 mm/s였고 경로가 달랐다. Home 중 일반 조작은 소비하고 Share 중단, GUI 종료·Ctrl+C와 제조사 보호는 유지한다. 과거 작업 시작 자세에서 Home으로 직접 이탈하는 미승인 경로의 기존 잠금도 유지한다. [실측 Trace](../../tmp/act/tracking-stall.9e0cttqb/trace.json) · [SDK MoveJ](https://github.com/neuromeka-robotics/neuromeka-package/blob/develop/python/neuromeka/indydcp3_channels/_control.py)
 
 ## 팀 QP 원본과 ACT 데이터 계약
 

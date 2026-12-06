@@ -1299,7 +1299,7 @@ class TaskAbsoluteTests(unittest.TestCase):
                 self.assertEqual((limits.vel_ratio, limits.acc_ratio), sdk_ratios)
                 self.assertEqual(limits.home.joints_deg, collect._REVIEWED_HOME)
                 self.assertEqual((limits.home.vel_ratio, limits.home.acc_ratio, limits.home.tolerance_deg),
-                                 (16., 5., .5))
+                                 (25., 5., .5))
                 self.assertFalse(limits.enable_p1)
                 self.assertIsNone(limits.arm_start)
                 self.assertEqual(args.movej_work_start.joints_deg, collect._REVIEWED_WORK_START)
@@ -2067,6 +2067,40 @@ class TaskAbsoluteTests(unittest.TestCase):
         self.assertEqual(first["action_source_ack_host_s"], metadata["initial_action_ack_host_s"])
         self.assertIsNotNone(second["arm_accepted_host_s"])
         self.assertEqual(len(validate(self.tmp)), 1)
+
+    def test_home_chord_is_ignored_until_the_recorded_episode_is_saved(self):
+        origin = (-10.71, -20.91, -120.74, 120., -52.4, 9.43)
+        self.limits = replace(self.limits, home=self.task.Home(origin, 25., 5., .5, .15))
+        chord = XboxSample(1., NEUTRAL, view=True, y=True)
+        y_held = XboxSample(1., NEUTRAL, y=True)
+        neutral = XboxSample(1., NEUTRAL)
+        left = XboxSample(1., (1., 0., 0., 0., 0., 0., 0.))
+        with self.open_team_session(operational=True) as session:
+            self.assertTrue(session._arm())
+            # Try Home before the first joint ACK and again after the left stick created a row.
+            self.assertTrue(self.episode(session, chord, y_held, left, chord, y_held,
+                                         XboxSample(1., NEUTRAL, record=True)), session.error)
+            self.assertEqual(self.rpc.sent.count("MoveTeleJ"), 1)
+            self.assertNotIn("MoveJ", self.rpc.sent)
+            self.assertEqual(session.data_collector.traj_len, 3)
+
+            self.source.read.side_effect = lambda: self.sample
+            self.sample = chord
+            session.poll_operator()
+            self.assertTrue(session.pending_episode)
+            self.assertTrue(session.key("s"), session.error)
+            session.poll_operator()  # The held chord cannot replay after saving.
+            self.assertEqual(session.phase, "disarmed")
+            self.assertNotIn("MoveJ", self.rpc.sent)
+            self.sample = neutral
+            session.poll_operator()
+            self.assertEqual(session.phase, "armed")
+            self.source.read.side_effect = [chord] + [neutral] * 8
+            self.assertFalse(session.exec_collection(), session.error)
+            self.assertTrue(session.stop_confirmed, session.error)
+            move, = [req for name, req, _ in self.rpc.calls if name == "MoveJ"]
+            np.testing.assert_allclose(move.target.j_target, origin, rtol=0, atol=1e-5)
+            self.assertEqual((move.vel_ratio, move.acc_ratio), (25., 5.))
 
     def test_operational_discard_rearms_but_free_teleop_fault_latches(self):
         origin = (-10.71, -20.91, -120.74, 120., -52.4, 9.43)
