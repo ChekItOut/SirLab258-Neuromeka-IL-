@@ -204,7 +204,7 @@ class XboxDevice(BaseDevice):
         self._start_pose = None
         self._replay_start = False
         self._motion_permitted = False
-        self._previous = None
+        self.last_sample = None
         self._request = None
         self._gripper_edges = (False, False)
         self.last_sample_time = None
@@ -288,7 +288,7 @@ class XboxDevice(BaseDevice):
         """Require a current sample, including each trigger independently."""
         if self._closed or self.last_error is not None:
             return False
-        previous = self._previous
+        previous = self.last_sample
         try:
             sample, axes = self._read()
         except (OSError, TypeError, ValueError) as exc:
@@ -343,7 +343,7 @@ class XboxDevice(BaseDevice):
         return sample, axes
 
     def _handle_buttons(self, sample):
-        previous, self._previous = self._previous, sample
+        previous, self.last_sample = self.last_sample, sample
         self._gripper_edges = (False, False)
         if previous is None:
             return

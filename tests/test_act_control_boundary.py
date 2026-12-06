@@ -1279,15 +1279,23 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.assertEqual(scheduler.phase, "disarmed")
             self.assertFalse(self.xbox.motion_permitted)
 
-    def test_qp_view_a_uses_only_selected_entry_and_arm_is_independent(self):
-        from scripts.act.collect import load_record_profile, load_work_start_route
+    def test_qp_view_a_uses_default_home_entry_and_arm_is_independent(self):
+        from scripts.act import collect
 
         model = self.joint_fixture(qp=True)
-        _, entry, _ = load_record_profile(None, "from-home")
-        path = self.tmp / "entry.from-home.candidate.json"
-        path.write_text(json.dumps(entry))
-        self.limits, route = load_work_start_route(path, self.limits, entry["devices"]["ip"])
+        with (patch.object(sys, "argv", ["act record", "--gui", "--trial-qp"]),
+              patch.object(sys.stdin, "isatty", return_value=True),
+              patch("scripts.act.recorder_gui.RecorderWindow") as window, patch.object(collect, "_collect") as record):
+            window.return_value.run.side_effect = lambda callback: callback()
+            collect.main()
+        args, _, self.limits, _ = record.call_args.args
+        route = args.movej_work_start
+        _, _, commissioned = collect.load_record_profile(None, "from-home")
+        self.assertEqual((self.limits.home, route), (commissioned.home, commissioned.arm_start))
         self.assertIsNone(self.limits.arm_start)
+        self.assertEqual(collect.load_work_start_route(None, self.limits, "192.0.2.1"), (self.limits, None))
+        with self.assertRaisesRegex(ValueError, "robot IP"):
+            collect.load_work_start_route(collect.QP_WORK_START_ROUTE, self.limits, "192.0.2.1")
         chord = XboxSample(1., NEUTRAL, view=True, grasp=True)
         with self.open_session(joint_controller=model, work_start_route=route) as session:
             self.arm(session)  # Current measured joints are neither Home nor the work start.
@@ -1300,6 +1308,7 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.sample = chord
             session.poll_operator()
             self.assertNotIn("MoveJ", self.rpc.sent)
+            self.assertIn("requires Home", session.episode_result)
             self.rpc.joints = list(self.limits.home.joints_deg)
             self.sample = XboxSample(1., NEUTRAL)
             session.poll_operator()
@@ -1412,6 +1421,8 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.assertEqual(scheduler.phase, "disarmed")
 
     def test_work_start_arrival_must_meet_arm_tolerance(self):
+        from tools.diagnostics.release_trace import ReleaseTrace
+
         home = self.task.Home((0,) * 6, 5, 10, 1., .04)
         start = self.task.ArmStart((1, 2, 3, 4, 5, 6), .1, movej_from_joints_deg=(home.joints_deg,))
         self.limits = replace(self.limits, home=home, arm_start=start)
@@ -1422,7 +1433,8 @@ class TaskAbsoluteTests(unittest.TestCase):
             return common_msgs.Response(code=0)
 
         self.rpc.fail["MoveJ"] = miss_work_start
-        with self.open_session() as scheduler:
+        trace = ReleaseTrace()
+        with self.open_session(release_trace=trace) as scheduler:
             scheduler.poll_operator()
             self.sample = XboxSample(1., NEUTRAL, view=True, grasp=True)
             scheduler.poll_operator()
@@ -1430,6 +1442,36 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.assertEqual(scheduler.phase, "fault")
             self.assertTrue(scheduler.stop_confirmed)
             self.assertFalse(self.xbox.motion_permitted)
+        failed, = [e for e in trace.save(self.tmp / "movej.json")["teleop_events"]
+                   if e["event"] == "work_start_movej_failed"]
+        self.assertIn("target and Idle unconfirmed", failed["error"])
+        self.assertTrue(failed["idle_stop_confirmed"])
+
+    def test_work_start_reports_xbox_input_that_interrupted_movej(self):
+        from scripts.act.collect import load_work_start_route, MEASURED_TRANSLATION_PROFILE
+        from tools.diagnostics.release_trace import ReleaseTrace
+
+        spec, limits = self.task.load_operation(MEASURED_TRANSLATION_PROFILE)
+        self.limits, route = load_work_start_route(None, limits, spec["devices"]["ip"])
+        self.rpc.joints = list(self.limits.home.joints_deg)
+        axes = (0., .5, 0., 0., 0., 0., 0.)
+
+        def move_then_stick_input():
+            self.sample = XboxSample(1., axes)
+            return common_msgs.Response(code=0)
+
+        self.rpc.fail["MoveJ"] = move_then_stick_input
+        trace = ReleaseTrace()
+        with self.open_session(release_trace=trace, work_start_route=route) as session:
+            session.poll_operator()
+            self.sample = XboxSample(1., NEUTRAL, view=True, grasp=True)
+            session.poll_operator()
+            self.assertEqual(self.rpc.sent, ["MoveJ", "StopMotion"])
+        event = trace.save(self.tmp / "input.json")["teleop_events"][-1]
+        self.assertEqual(event["event"], "work_start_movej_failed")
+        self.assertEqual(event["error"], "Xbox during Work start: input not neutral")
+        self.assertEqual(tuple(event["last_valid_xbox_sample"]["axes"]), axes)
+        self.assertTrue(event["idle_stop_confirmed"])
 
     def test_managed_recorder_buttons_save_resume_discard_and_protect_files(self):
         from scripts.act.collect import _gui_key, collection_config

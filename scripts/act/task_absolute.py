@@ -1,7 +1,7 @@
 """Foreground ownership and stop boundary for the official Xbox Collector."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from fcntl import LOCK_EX, LOCK_NB, flock
 from functools import partial
 from importlib.metadata import version
@@ -868,6 +868,9 @@ class _GuardedScheduler(DataCollectionScheduler):
             if not at_start and not self._leaving_work_start:
                 return
         self._teleop_event("work_start_movej_locked", target=target, measured_q_deg=joints.tolist())
+        if target == "work_start" and start.movej_from_joints_deg == (self.limits.home.joints_deg,):
+            raise _WorkStartRouteLocked(f"View+A requires Home (±{start.tolerance_deg:g}° per joint). "
+                                        f"Measured J1–J6: {joints.round(2).tolist()}°.")
         raise _WorkStartRouteLocked(f"MoveJ to {target} is locked from measured J1–J6 "
                                     f"{joints.round(2).tolist()}°. Check the field-approved route in the trial profile.")
 
@@ -902,8 +905,11 @@ class _GuardedScheduler(DataCollectionScheduler):
                 params["home_pos"] = original
 
             def arrived():
-                if not self.xbox.check_neutral(home_request=request) or self.xbox.take_operator_request() is not None:
-                    raise RuntimeError(f"Xbox invalid or operator request during {name}")
+                if not self.xbox.check_neutral(home_request=request):
+                    raise RuntimeError(f"Xbox during {name}: {self.xbox.last_error or 'input not neutral'}")
+                pending = self.xbox.take_operator_request()
+                if pending is not None:
+                    raise RuntimeError(f"Xbox {pending.name} requested during {name}")
                 state = self.get_robot_data()
                 if self._release_trace is not None:
                     self._release_trace.observe_home(monotonic(), state)
@@ -930,6 +936,11 @@ class _GuardedScheduler(DataCollectionScheduler):
             return False
         except BaseException as exc:
             self._end_motion(exc)
+            if self._release_trace is not None and (work_start or self._leaving_work_start):
+                sample = self.xbox.last_sample
+                self._teleop_event("work_start_movej_failed", target=name, error=self.error,
+                                   last_valid_xbox_sample=asdict(sample) if sample is not None else None,
+                                   idle_stop_confirmed=self.stop_confirmed)
             if not isinstance(exc, Exception):
                 raise
             return False

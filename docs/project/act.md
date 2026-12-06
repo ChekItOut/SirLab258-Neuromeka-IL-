@@ -16,13 +16,9 @@ Xbox XYZ·Roll·Pitch·Yaw를 조작하면 PC가 실측 관절에서 그 프레�
 2. 1단계에서 병진·입력 해제, 단독 및 병진과 동시 Roll·Pitch·Yaw를 확인한다. 손을 기울인 뒤 병진할 때와 중립일 때 각각 의도대로 움직이는지, 손끝 높이와 파지 방향이 실제 작업에 맞는지 확인한다. 이상이 있으면 기존 **Share DISARM → 폐기** 절차를 사용한다.
 3. **Menu → 정지·DISARM 확인 → 저장** 후 `./scripts/bin/act dataset validate "$DATASET_ID"`로 짧은 Episode를 검증한다. 정상이면 같은 GUI에서 이어 수집한다. 타이밍 JSON에는 `joint_solver=mobility_qp`가 남는다. 공식 HDF5의 `tele_abs_control_0`는 ACK한 관절 목표의 FK, `p_0`는 실측 TCP다. 원래 요청 TCP·관측 및 송신 관절·각 시각은 Trace에 남는다. SDK 3.4.2.2의 기존 `GetControlData`에 내부 `qdes`가 없어 `controller_qdes_deg`는 `null`이다.
 
-**View+A를 함께 쓸 때**에는 현장에서 해당 경로와 작업 셀 조건을 승인한 프로필을 명시한다. 아래 파일은 이 장비에 남아 있는 **Home → 작업 시작** 진입 후보이다. 도착·Idle과 DISARM 기록이 있고, 역방향 권한 목록은 비어 있다.
+**수동 자세 이동**은 DISARM·Idle에서 요청한다. **View+Y**는 Home, **View+X**는 P1, **View+A**는 작업 시작 자세다. 위 QP 실행 명령은 이 장비에서 검증한 **Home → 작업 시작** 단방향 경로를 기본으로 읽는다. Home의 여섯 관절이 각각 ±0.5° 안에 있을 때 스틱·트리거를 놓고 View를 누른 채 A를 한 번 누른다. 버튼을 놓아도 MoveJ 5/5는 도착까지 진행하며, 이동 중에는 다른 조작을 하지 않는다. 도착 후 DISARM이 유지되고 Share ARM은 작업 시작 자세와 독립적이다. P1·임의 자세에서의 직접 진입과 작업 시작에서의 역방향은 잠겨 있다. [기본 경로 프로필](../../scripts/act/work-start-from-home.json) · [현장 진입 시험](../../.act_deploy/work-start.NvivujUB/entry.json) · [후속 수집 도착 기록](../../tmp/act/tracking-stall.9e0cttqb/trace.json)
 
-```bash
-./scripts/bin/act record --gui --trial-qp --work-start-route .act_deploy/work-start.NvivujUB/entry.from-home.candidate.json
-```
-
-이 옵션은 해당 파일의 MoveJ 자세·속도·도착 허용오차와 진입·이탈 방향만 사용한다. 이 후보에서 **DISARM·Idle, Home ±0.5°**일 때 Xbox **View+A**로 직접 요청하면 기존 MoveJ 5/5로 진입하고 도착 후 DISARM이다. 작업 시작에서 Home 또는 P1로 직접 나가는 권한은 이 파일에 없다. QP의 Share ARM은 작업 시작에 종속되지 않는다. 기존 작업 시작 전용 `--limits` 프로필을 직접 선택하면 그 프로필의 ARM 조건이 적용된다. [진입 Trace](../../.act_deploy/work-start.NvivujUB/entry.json) · [기존 수동 진입·이탈 절차](#작업-시작-자세의-수동-movej-승인)
+최신 실물 세션은 경로 파일을 명시했고, Home 밖에서 두 번 차단된 뒤 Home에서 MoveJ를 시작했다. 약 0.8초까지 이동이 관측됐고 이후 터미널에 `Xbox invalid or operator request during Work start`와 정지 확인이 출력됐다. 당시 Trace에는 이 순간의 Xbox 입력이 없다. 이후 같은 상황에서는 `work_start_movej_failed`에 오류 사유·마지막 유효 Xbox 입력·정지 확인 결과가 남는다. [해당 실행 Trace](../../tmp/act/tracking-stall.qu9zh1yr/trace.json)
 
 ### 오프라인 이동 비교
 

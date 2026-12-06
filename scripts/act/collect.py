@@ -16,6 +16,7 @@ from scripts.act.dataset import CAMERAS, DEFAULT_ROOT, TASK, Dataset, create_dat
 ROOT = Path(__file__).resolve().parents[2]
 OPERATION_PROFILE = ROOT / ".act_deploy/operation.json"
 WORK_START_TRIAL = ROOT / "scripts/act/work-start-trial.json"
+QP_WORK_START_ROUTE = ROOT / "scripts/act/work-start-from-home.json"
 MEASURED_TRANSLATION_PROFILE = ROOT / "scripts/act/measured-translation-trial.json"
 # Only this pair of poses was compared against the bare-arm meshes for commissioning.
 _REVIEWED_HOME = (0.005221, 40.003174, -129.99664, 90.00087, 0.000435, 90.507)
@@ -51,10 +52,12 @@ def load_work_start_route(path, limits, ip):
     """Use only the selected robot's approved MoveJ settings in the general QP trial."""
     from scripts.act.task_absolute import load_operation
 
-    route_spec, route_limits = load_operation(path)
+    route_spec, route_limits = load_operation(path or QP_WORK_START_ROUTE)
     if route_limits.arm_start is None or route_limits.home is None:
         raise ValueError("The work-start route profile must define arm_start and home")
     if ip != route_spec.get("devices", {}).get("ip"):
+        if path is None:
+            return limits, None
         raise ValueError("The selected robot IP differs from the work-start route profile")
     return replace(limits, home=route_limits.home, enable_p1=route_limits.enable_p1), route_limits.arm_start
 
@@ -132,7 +135,7 @@ def main():
     motion.add_argument("--trial-qp", dest="joint_solver", action="store_const", const="mobility_qp",
                         help="prioritize Xbox motion with incremental QP and SDK Joint Absolute")
     parser.add_argument("--work-start-route", type=Path, metavar="PROFILE",
-                        help="with --trial-qp, use the field-approved View+A MoveJ routes from this profile")
+                        help="override the QP robot's default Home-to-work-start View+A route")
     parser.add_argument("--ip", help="override devices.ip in the operation JSON")
     parser.add_argument("--xbox", help="override devices.xbox in the operation JSON")
     parser.add_argument("--share-code", type=int, help="override devices.share_code in the operation JSON")
@@ -174,12 +177,12 @@ def main():
     if args.trial_work_start_movej and args.ip not in (None, devices.get("ip")):
         parser.error("The work-start trial uses the robot IP in the built-in trial profile")
     args.movej_work_start = None
-    if args.work_start_route is not None:
+    if args.joint_solver == "mobility_qp":
         try:
             limits, args.movej_work_start = load_work_start_route(args.work_start_route, limits,
                                                                   args.ip or devices.get("ip"))
         except (OSError, TypeError, KeyError, ValueError) as exc:
-            parser.error(f"{args.work_start_route}: {exc}")
+            parser.error(f"{args.work_start_route or QP_WORK_START_ROUTE}: {exc}")
     for option in ("ip", "xbox", "mark7_port"):
         value = getattr(args, option)
         if value is None:
@@ -308,7 +311,7 @@ def _record(args, run, spec, limits, dataset, writer, gui):
                     qdes_source="Pre-send GetControlData observation if available; SDK 3.4.2.2 omits qdes.",
                 )
             if args.movej_work_start is not None:
-                profile["work_start_route"] = {"path": str(args.work_start_route.resolve()),
+                profile["work_start_route"] = {"path": str((args.work_start_route or QP_WORK_START_ROUTE).resolve()),
                                                "home": asdict(limits.home), "enable_p1": limits.enable_p1,
                                                "routes": asdict(args.movej_work_start)}
             trace = ReleaseTrace(profile=profile)
@@ -384,7 +387,10 @@ def _record(args, run, spec, limits, dataset, writer, gui):
                       flush=True)
             route = args.movej_work_start or limits.arm_start
             if route is not None and limits.home is not None:
-                print(f"View+A = work start. Approved MoveJ origins: {len(route.movej_from_joints_deg)}. "
+                origins = (f"Home (±{route.tolerance_deg:g}° per joint)"
+                           if route.movej_from_joints_deg == (limits.home.joints_deg,)
+                           else str(len(route.movej_from_joints_deg)))
+                print(f"View+A = work start. Approved MoveJ origins: {origins}. "
                       f"Work-start exits: {', '.join(route.movej_exit_targets) or 'locked'}.", flush=True)
             with terminal_keys() as read_key:
                 ok = session.run(read_key, read_gui_key=read_gui_key, pending_signal=pending_signal)
