@@ -187,7 +187,7 @@ def _ack(response, command, *, read=False):
 
 @contextmanager
 def guarded_xbox_scheduler(config, *, robot, xbox, mark7, limits, lock_path, camera=None, release_trace=None,
-                           recording_timing=None, joint_controller=None):
+                           recording_timing=None, joint_controller=None, work_start_route=None):
     """Own the foreground Collector and its devices for the duration of the context."""
     if limits.approved is not True:
         raise ValueError("Explicit approval of Task Absolute limits is required")
@@ -213,14 +213,16 @@ def guarded_xbox_scheduler(config, *, robot, xbox, mark7, limits, lock_path, cam
                      task_config=replace(config.task_config, extra_config=extra))
     with Path(lock_path).open("a") as lock:
         flock(lock, LOCK_EX | LOCK_NB)
+        work_start_route = work_start_route or limits.arm_start
         xbox.enable_p1 = limits.enable_p1 is True and limits.home is not None
-        xbox.enable_work_start = limits.arm_start is not None and limits.home is not None
+        xbox.enable_work_start = work_start_route is not None and limits.home is not None
         xbox.tracking_limit = limits.tracking_limit
         xbox.max_target_step_mm = limits.linear_mm_s * xbox.control_dt
         scheduler = create_xbox_scheduler(
             config, robot=robot, xbox=xbox, mark7=mark7, camera=camera,
             scheduler_type=partial(_GuardedScheduler, xbox=xbox, limits=limits, release_trace=release_trace,
-                                   recording_timing=recording_timing, joint_controller=joint_controller),
+                                   recording_timing=recording_timing, joint_controller=joint_controller,
+                                   work_start_route=work_start_route),
         )
         try:
             yield scheduler
@@ -232,9 +234,10 @@ class _GuardedScheduler(DataCollectionScheduler):
     """Reuse the Collector loop and writer, own its lifecycle and SDK send boundary."""
 
     def __init__(self, *, robot, xbox, limits, release_trace=None, recording_timing=None, joint_controller=None,
-                 **kwargs):
+                 work_start_route=None, **kwargs):
         (arm,) = robot.values()
         self.xbox, self.limits = xbox, limits
+        self._work_start_route = work_start_route
         self._joint_controller = joint_controller
         self._use_qp = False
         if joint_controller is not None:
@@ -583,8 +586,8 @@ class _GuardedScheduler(DataCollectionScheduler):
                     f"(linear {linear:.6f}/{max_linear:.6f} mm, angular {angular:.6f}/{max_angular:.6f} deg, "
                     f"control_dt={dt:g} s, since last send={elapsed})")
 
-    def _joint_goal(self, requested_tcp, state, previous):
-        from .joint_teleop import NoContinuousIK
+    def _joint_goal(self, requested_tcp, state, previous, request_origin):
+        from .joint_teleop import NoContinuousIK, _rotvec
 
         controller = self._joint_controller
         seed = self._last_joint_target
@@ -599,8 +602,16 @@ class _GuardedScheduler(DataCollectionScheduler):
 
         try:
             if self._use_qp:
-                q_wire, applied_tcp = controller.command(seed, requested_tcp, measured_q_deg=state["q"],
-                                                         measured_tcp_mm_deg=state["p"], step_error=step_error)
+                turn = np.zeros(3)
+                if self.xbox.rotation_step_active:
+                    # The incremental command uses the angular change the operator actually
+                    # requested. Older absolute posture error belongs to the secondary task.
+                    turn = _rotvec(rpy_matrix(np.deg2rad(requested_tcp[3:])) @
+                                   rpy_matrix(np.deg2rad(request_origin[3:])).T)
+                q_wire, applied_tcp = controller.command(
+                    seed, requested_tcp, measured_q_deg=state["q"], measured_tcp_mm_deg=state["p"],
+                    translation_active=self.xbox.translation_step_active, rotation_step_rad=turn,
+                    posture=not self.xbox.rotation_requested, step_error=step_error)
             else:
                 q_wire, applied_tcp = controller.command(seed, requested_tcp, step_error=step_error)
         except NoContinuousIK as exc:
@@ -656,14 +667,15 @@ class _GuardedScheduler(DataCollectionScheduler):
                 # persistent residual. Check their INPUT increment here. Changing
                 # measured-TCP XYZ is already rebased on the previous accepted XYZ.
                 request_origin = previous.copy()
-                request_origin[3:] = self._last_requested_tcp[3:]
+                if not self.xbox.rotation_rebased:
+                    request_origin[3:] = self._last_requested_tcp[3:]
                 if np.array_equal(requested[:3], self._last_requested_tcp[:3]):
                     request_origin[:3] = self._last_requested_tcp[:3]
             if error := self._step_error(requested, request_origin):
                 raise ValueError(error)
             if self._joint_controller is not None:
                 started = monotonic()
-                q_wire, target, hold_reason = self._joint_goal(requested, state, previous)
+                q_wire, target, hold_reason = self._joint_goal(requested, state, previous, request_origin)
                 solve_s = monotonic() - started
         self._frame_state = None
         self._check_interrupt()
@@ -698,9 +710,14 @@ class _GuardedScheduler(DataCollectionScheduler):
             # The official Collector buffered the original request just before tele_move.
             self.data_collector.traj[f"tele_abs_control_{self.robot_ids[0]}"][-1] = self._last_target.copy()
             if first_neutral or hold_reason is not None:
-                self.xbox.reject_motion(self._last_target, keep_previous_rotation=self._use_qp and not first_neutral)
-            if self._use_qp and hold_reason is None:
-                self._last_requested_tcp = (self._last_target if first_neutral else requested).copy()
+                reference = None
+                if self._use_qp and self._last_requested_tcp is not None:
+                    reference = self._last_requested_tcp[3:]
+                self.xbox.reject_motion(self._last_target, rotation_reference=reference)
+            if self._use_qp:
+                self.xbox.last_acked_rpy = self._last_target[3:]
+                if hold_reason is None:
+                    self._last_requested_tcp = (self._last_target if first_neutral else requested).copy()
         if self.xbox.translation_reference == "measured_tcp":
             self.xbox.last_acked_xyz = self._last_target[:3]
         if self._stall_detector is not None and not self._soft_stopping:
@@ -833,7 +850,7 @@ class _GuardedScheduler(DataCollectionScheduler):
         return self.home()
 
     def _check_work_start_route(self, state):
-        start = self.limits.arm_start
+        start = self._work_start_route
         if start is None:
             return
         joints = _vector(state["q"], 6)
@@ -860,7 +877,7 @@ class _GuardedScheduler(DataCollectionScheduler):
         work_start = request is OperatorRequest.WORK_START
         if p1 and self.limits.enable_p1 is not True:
             return False
-        if work_start and self.limits.arm_start is None:
+        if work_start and self._work_start_route is None:
             return False
         if (home is None or self.phase != "disarmed" or self.shutdown or self.pending_episode
                 or self.saving_episode or self._collection_triggered or not self.xbox.check_neutral(home_request=request)
@@ -870,8 +887,8 @@ class _GuardedScheduler(DataCollectionScheduler):
         name = _MOVEJ_NAMES.get(request, "Home")
         tolerance = home.tolerance_deg
         if work_start:
-            target = self.limits.arm_start.joints_deg
-            tolerance = min(tolerance, self.limits.arm_start.tolerance_deg)
+            target = self._work_start_route.joints_deg
+            tolerance = min(tolerance, self._work_start_route.tolerance_deg)
         try:
             self.phase = "home"
             self._home_request = request
@@ -902,7 +919,7 @@ class _GuardedScheduler(DataCollectionScheduler):
             if work_start or self._leaving_work_start:
                 self._teleop_event("work_start_movej_reached", target=name, measured_q_deg=list(self.latest_robot_state["q"]),
                                    target_q_deg=list(target))
-            if self.limits.arm_start is not None:
+            if self._work_start_route is not None:
                 self.episode_result = f"{name} reached. DISARM."
             return True
         except _WorkStartRouteLocked as exc:
@@ -1003,7 +1020,7 @@ class _GuardedScheduler(DataCollectionScheduler):
                             references = [] if home is None else [("home", home.joints_deg, home.tolerance_deg)]
                             if home is not None and self.limits.enable_p1:
                                 references.append(("p1", _P1_JOINTS_DEG, home.tolerance_deg))
-                            start = self.limits.arm_start
+                            start = self._work_start_route
                             if start is not None:
                                 references.append(("work_start", start.joints_deg, start.tolerance_deg))
                             self.dataset.register(episode_id, frames, self._recording_timing.rows, references)

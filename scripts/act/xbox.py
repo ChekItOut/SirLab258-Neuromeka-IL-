@@ -222,8 +222,11 @@ class XboxDevice(BaseDevice):
         self._replay_start = self._start_pose is not None
         self._active = False
         self.motion_input_active = False
+        self.translation_step_active = False
+        self.rotation_requested = self.rotation_rebased = False
         self._translation_was_active = False
         self.last_acked_xyz = None
+        self.last_acked_rpy = None
         self.measured_translation_step_mm = 0. if self.translation_reference == "measured_tcp" else None
         self._record_down = None
         self._offset = np.zeros(6)
@@ -246,6 +249,10 @@ class XboxDevice(BaseDevice):
     @property
     def recording_active(self):
         return self._active
+
+    @property
+    def rotation_step_active(self):
+        return self._rotation_step is not None and np.any(self._rotation_step)
 
     @property
     def translation_speed(self):
@@ -417,12 +424,19 @@ class XboxDevice(BaseDevice):
                                                  limits.rotation_start_deg, limits.rotation_full_deg)
         return translation_step, rotation_step
 
-    def reject_motion(self, acked_pose, *, keep_previous_rotation=False):
-        """Discard this Xbox increment, optionally preserving the prior absolute rotation request."""
+    def _anchor_rotation(self, rpy_deg):
+        # Keep the joystick's accumulated Euler chart when changing its robot reference.
+        frame = self.transform.R_RV
+        relative = frame @ self.transform.current_device.rot @ self.transform.init_device.rot.T @ frame.T
+        self.transform.init_robot_end.rot = relative.T @ rpy_matrix(np.deg2rad(rpy_deg))
+
+    def reject_motion(self, acked_pose, *, rotation_reference=None):
+        """Discard an unsent increment and restore the preceding request or ACK."""
         pose = np.asarray(acked_pose, dtype=float)
         transform = self.transform
         self.last_acked_xyz = pose[:3].copy()
         self._translation_was_active = False
+        self.translation_step_active = False
         if self.translation_reference == "measured_tcp":
             self.measured_translation_step_mm = 0.
         self._offset[:3] = transform.init_device.pos / 1000.
@@ -435,13 +449,9 @@ class XboxDevice(BaseDevice):
             self._offset[3:] -= self._rotation_step
             self._rotation_step = None
         transform.current_device.rot = rpy_matrix(self._offset[3:])
-        if keep_previous_rotation:
-            # Incremental QP may have an accepted FK different from the absolute
-            # orientation request. Undo only this rejected stick increment.
-            return
-        frame = transform.R_RV
-        relative = frame @ transform.current_device.rot @ transform.init_device.rot.T @ frame.T
-        transform.init_robot_end.rot = relative.T @ rpy_matrix(np.deg2rad(pose[3:]))
+        self._anchor_rotation(pose[3:] if rotation_reference is None else rotation_reference)
+        if self.rotation_rebased:
+            self.rotation_requested = False
 
     def _get_input(self, robot_pose):
         if self._replay_start:
@@ -474,7 +484,8 @@ class XboxDevice(BaseDevice):
         self._record_down = bool(sample.record)
         translation, rotation = self._motion(axes)
         translating = bool(np.any(translation))
-        self.motion_input_active = translating or bool(np.any(rotation))
+        turning = bool(np.any(rotation))
+        self.motion_input_active = translating or turning
         if self.input_observer is not None:
             self.input_observer(sample, translation, rotation)
         if not self._active:
@@ -489,6 +500,12 @@ class XboxDevice(BaseDevice):
 
         if any(self._gripper_edges):
             self.gripper = int(self._gripper_edges[1])
+        self.rotation_rebased = turning and not self.rotation_requested and self.last_acked_rpy is not None
+        self.rotation_requested = turning
+        if self.rotation_rebased:
+            # A new manual turn starts from the wrist attitude the QP actually sent.
+            # Subsequent increments on the same gesture keep the tracking-error limit.
+            self._anchor_rotation(self.last_acked_rpy)
         # Use SpaceMouse's gain curve with vector speed caps for combined axes.
         translation_step = _cap(translation * (1 + np.abs(translation))) * self.translation_speed * self.control_dt
         budget = self.rotation_speed * self.control_dt
@@ -503,6 +520,7 @@ class XboxDevice(BaseDevice):
         if measured:
             step_mm = self.transform.R_RV @ (translation_step * 1000.)
             self.measured_translation_step_mm = float(np.linalg.norm(step_mm))
+            self.translation_step_active = self.measured_translation_step_mm > 0.
             if rebase:
                 xyz = pose[:3] + step_mm
                 if self.last_acked_xyz is not None:

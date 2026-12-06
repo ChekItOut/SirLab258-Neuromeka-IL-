@@ -146,11 +146,12 @@ class TaskAbsoluteTests(unittest.TestCase):
     def stop_mocks(self):
         self.viz.stop()
 
-    def open_session(self, *, release_trace=None, joint_controller=None):
+    def open_session(self, *, release_trace=None, joint_controller=None, work_start_route=None):
         return self.task.guarded_xbox_scheduler(self.config, robot=self.robot, xbox=self.xbox,
                                                mark7=self.gripper, limits=self.limits,
                                                lock_path=self.tmp / "test.lock", camera={"wrist": self.camera},
-                                               release_trace=release_trace, joint_controller=joint_controller)
+                                               release_trace=release_trace, joint_controller=joint_controller,
+                                               work_start_route=work_start_route)
 
     def joint_fixture(self, *, j4=120., qp=False):
         from scripts.act.joint_teleop import IncrementalJointQP, JointTeleop
@@ -1278,6 +1279,42 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.assertEqual(scheduler.phase, "disarmed")
             self.assertFalse(self.xbox.motion_permitted)
 
+    def test_qp_view_a_uses_only_selected_entry_and_arm_is_independent(self):
+        from scripts.act.collect import load_record_profile, load_work_start_route
+
+        model = self.joint_fixture(qp=True)
+        _, entry, _ = load_record_profile(None, "from-home")
+        path = self.tmp / "entry.from-home.candidate.json"
+        path.write_text(json.dumps(entry))
+        self.limits, route = load_work_start_route(path, self.limits, entry["devices"]["ip"])
+        self.assertIsNone(self.limits.arm_start)
+        chord = XboxSample(1., NEUTRAL, view=True, grasp=True)
+        with self.open_session(joint_controller=model, work_start_route=route) as session:
+            self.arm(session)  # Current measured joints are neither Home nor the work start.
+            self.assertEqual(session.phase, "armed")
+            self.sample = XboxSample(1., NEUTRAL)
+            self.arm(session)
+            self.assertEqual(session.phase, "disarmed")
+            self.sample = XboxSample(1., NEUTRAL)
+            session.poll_operator()
+            self.sample = chord
+            session.poll_operator()
+            self.assertNotIn("MoveJ", self.rpc.sent)
+            self.rpc.joints = list(self.limits.home.joints_deg)
+            self.sample = XboxSample(1., NEUTRAL)
+            session.poll_operator()
+            self.sample = chord
+            session.poll_operator()
+            self.assertEqual(session.phase, "disarmed")
+            self.assertTrue(session.stop_confirmed)
+            np.testing.assert_allclose(self.rpc.joints, route.joints_deg, rtol=0, atol=1e-5)
+            self.sample = XboxSample(1., NEUTRAL)
+            session.poll_operator()
+            self.sample = XboxSample(1., NEUTRAL, view=True, y=True)
+            session.poll_operator()  # The selected entry profile contains no reverse permission.
+            self.assertEqual(self.rpc.sent.count("MoveJ"), 1)
+            self.assertEqual(self.rpc.sent.count("StartTeleOp"), 1)
+
     def test_approved_work_start_round_trip_requires_separate_requests(self):
         from tools.diagnostics.release_trace import ReleaseTrace
 
@@ -1692,7 +1729,7 @@ class TaskAbsoluteTests(unittest.TestCase):
         self.check_joint_recording(self.joint_fixture(), "exact_ik")
 
     def test_qp_ack_fk_roundtrips_through_rgb_hdf5_and_act_preprocessing(self):
-        self.check_joint_recording(self.joint_fixture(j4=175., qp=True), "incremental_qp")
+        self.check_joint_recording(self.joint_fixture(j4=175., qp=True), "mobility_qp")
 
     def check_joint_recording(self, model, solver):
         from scripts.act.collect import collection_config
@@ -1752,10 +1789,12 @@ class TaskAbsoluteTests(unittest.TestCase):
         metadata = json.loads((train / "timing/0.json").read_text())
         self.assertEqual(metadata["action_source"], "fk_of_acked_move_tele_j")
         self.assertEqual(metadata["joint_solver"], solver)
-        if solver == "incremental_qp":
-            # At J4's surveyed upper bound the applied pose differs from the raw Xbox request.
-            self.assertGreater(np.linalg.norm(np.subtract(trace_rows[-1]["requested_tcp_mm_deg"][:3],
-                                                          expected[-1, :3])), 1e-3)
+        if solver == "mobility_qp":
+            from tools.diagnostics.release_trace import _pose_delta
+            # At J4's upper bound, compensating the attitude must yield to the requested +X.
+            requested = trace_rows[-1]["requested_tcp_mm_deg"]
+            self.assertGreater(expected[-1, 0], trace_rows[0]["target_tcp_mm_deg"][0])
+            self.assertGreater(_pose_delta(requested, expected[-1])[1], 1e-3)
         with h5py.File(train / "data" / TASK / "0.h5") as raw:
             sample = {key: value[:] for key, value in raw.items()}
         np.testing.assert_array_equal(sample["tele_abs_control_0"], expected)
@@ -1771,8 +1810,10 @@ class TaskAbsoluteTests(unittest.TestCase):
         with h5py.File(train / "processed_data" / TASK / "0.h5") as data:
             processed = {key: value[:] for key, value in data.items()}
         np.testing.assert_allclose(processed["action.end_pos"], expected[:, :3] / 1000)
-        np.testing.assert_allclose(processed["action.end_ori"][-1, 0],
-                                   self.task.rpy_matrix(np.deg2rad(expected[-1, 3:])), atol=2e-7)
+        # Official preprocessing multiplies raw float32 degrees by pi, then divides by 180.
+        expected_rpy_rad = expected[:, 3:] * np.pi / 180.
+        np.testing.assert_allclose(processed["action.end_ori"][:, 0],
+                                   [self.task.rpy_matrix(rpy) for rpy in expected_rpy_rad], atol=2e-7)
         np.testing.assert_array_equal(processed["action.gripper_command"], [[1.], [0.]])
         for index, name in enumerate(CAMERAS, start=1):
             self.assertTrue((processed[f"observation.images.rgb.{name}"] == index).all())
@@ -1785,7 +1826,7 @@ class TaskAbsoluteTests(unittest.TestCase):
         event = self.check_tracking_stall_stops_episode(joint_controller=self.joint_fixture(qp=True))
         self.assertEqual(event["readback"]["method"], control_msgs.TELE_JOINT_ABSOLUTE)
 
-    def test_qp_retains_the_requested_tilt_while_feedback_catches_up(self):
+    def test_qp_neutral_holds_the_last_wire_target_while_feedback_catches_up(self):
         from tools.diagnostics.release_trace import ReleaseTrace, _pose_delta
 
         model = self.joint_fixture(qp=True)
@@ -1795,7 +1836,7 @@ class TaskAbsoluteTests(unittest.TestCase):
         def follow_after_release():
             nonlocal moves
             moves += 1
-            if moves > 13:
+            if moves > 7:
                 self.rpc.joints = list(self.rpc.calls[-1][1].jpos)
                 self.rpc.tcp = model.pose(self.rpc.joints).tolist()
             return common_msgs.Response(code=0)
@@ -1805,19 +1846,22 @@ class TaskAbsoluteTests(unittest.TestCase):
         neutral = XboxSample(1., NEUTRAL)
         with self.open_session(joint_controller=model, release_trace=trace) as session:
             self.arm(session)
-            self.assertTrue(self.episode(session, *([tilt] * 12), *([neutral] * 40),
+            self.assertTrue(self.episode(session, *([tilt] * 6), *([neutral] * 4),
                                          XboxSample(1., NEUTRAL, record=True)), session.error)
         rows = trace.save(self.tmp / "tilt.json")["frames"]
-        reference = rows[12]["requested_tcp_mm_deg"]
+        last_active = rows[6]
+        reference = last_active["requested_tcp_mm_deg"]
         budget = self.limits.angular_deg_s * self.config.robot_config.control_dt
-        self.assertGreater(_pose_delta(reference, rows[12]["target_tcp_mm_deg"])[1], budget)
+        self.assertGreater(_pose_delta(reference, last_active["measured_tcp_mm_deg"])[1], budget)
+        self.assertGreater(_pose_delta(last_active["target_tcp_mm_deg"], rows[0]["target_tcp_mm_deg"])[1], .01)
         for previous, row in zip(rows, rows[1:]):
             self.assertTrue(row["acked"])
             self.assertLessEqual(_pose_delta(previous["target_tcp_mm_deg"], row["target_tcp_mm_deg"])[1],
                                  budget + 1e-5)
-        for row in rows[13:]:
+        for row in rows[7:]:
             self.assertLess(_pose_delta(reference, row["requested_tcp_mm_deg"])[1], 1e-5)
-        self.assertLess(_pose_delta(reference, rows[-1]["target_tcp_mm_deg"])[1], .05)
+            self.assertEqual(row["target_joints_deg"], last_active["target_joints_deg"])
+            self.assertLess(_pose_delta(row["target_tcp_mm_deg"], last_active["target_tcp_mm_deg"])[0], 1e-8)
 
     def test_joint_full_speed_step_survives_wire_rounding_at_work_start(self):
         from tools.diagnostics.release_trace import ReleaseTrace

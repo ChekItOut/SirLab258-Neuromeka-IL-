@@ -233,15 +233,15 @@ def _box_quadratic(hessian, rhs, lower, upper):
 
 
 class IncrementalJointQP(Indy7Kinematics):
-    """One measured-state joint step towards an absolute Cartesian action."""
+    """Incremental operator motion with lower-priority orientation assistance."""
 
-    # Rotation and joint-motion weights in metres/radian. A rotation about
-    # base Z preserves inclination; base X/Y error is weighted more strongly.
-    # All three compare with the user's requested attitude, including any tilt.
-    tilt_weight = .36
-    yaw_weight = .25
+    # Metres/radian. During translation this is a local zero-spin preference.
+    # Direct operator rotation uses the ratio of the configured TCP rate scales.
+    zero_spin_weight = .025
     joint_weight = .008
     range_weight = 16.
+    tilt_weight = .36
+    yaw_weight = .10
 
     def __init__(self, mdh, safety, *, max_translation_mm, max_rotation_deg):
         super().__init__(mdh, safety)
@@ -250,68 +250,167 @@ class IncrementalJointQP(Indy7Kinematics):
         self.midpoint = (self.high + self.low) / 2
         self.half_range = (self.high - self.low) / 2
 
-    def command(self, seed_q_deg, requested_tcp_mm_deg, *, measured_q_deg,
-                measured_tcp_mm_deg, step_error=None):
-        """Return float32-wire joint positions and FK. The seed is the last ACK.
+    def _joint_cost(self, q):
+        relative = (q - self.midpoint) / self.half_range
+        return self.joint_weight * (1. + self.range_weight * relative**4)
 
-        The feedback error uses the controller's observed TCP and the Jacobian
-        uses its measured joints. The optimum is a displacement from that sample:
-        a frozen observation and unchanged request cannot integrate joint motion.
+    def _on_position(self, q, position, lower, upper):
+        """Retract a local joint step onto the specified finite FK position."""
+        for _ in range(8):
+            p, _, jac = self._fk(q)
+            residual = position - p
+            if np.linalg.norm(residual) < 1e-10:
+                return q
+            free = np.ones(6, dtype=bool)
+            cost = self._joint_cost(q)
+            for _ in range(6):
+                if not np.any(free):
+                    return None
+                j = jac[:3, free] / cost[free]
+                dq = np.zeros(6)
+                dq[free] = np.linalg.lstsq(j, residual, rcond=None)[0] / cost[free]
+                blocked = ((q <= lower) & (dq < 0)) | ((q >= upper) & (dq > 0))
+                if not np.any(blocked):
+                    break
+                free[blocked] = False
+            # Local Newton-iteration scale already used by the full-pose solver.
+            dq /= max(1., np.max(np.abs(dq)) / .035)
+            q = np.clip(q + dq, lower, upper)
+        return None
+
+    def _posture_step(self, q, rotation_error, jac, lower, upper):
+        """Minimise attitude residual and joint travel in the XYZ null space."""
+        free = np.ones(6, dtype=bool)
+        cost = self._joint_cost(q)
+        weights = np.array([self.tilt_weight, self.tilt_weight, self.yaw_weight])
+        for _ in range(6):
+            if not np.any(free):
+                break
+            _, singular, vt = np.linalg.svd(jac[:3, free], full_matrices=True)
+            rank = np.count_nonzero(singular > np.finfo(float).eps * 6 * singular[0])
+            null = vt[rank:].T
+            if not null.shape[1]:
+                break
+            angular = (weights[:, None] * jac[3:, free]) @ null
+            system = np.vstack((angular, cost[free, None] * null))
+            rhs = np.r_[weights * rotation_error, np.zeros(null.shape[0])]
+            dq = np.zeros(6)
+            dq[free] = null @ np.linalg.lstsq(system, rhs, rcond=None)[0]
+            blocked = ((q <= lower) & (dq < 0)) | ((q >= upper) & (dq > 0))
+            if np.any(blocked):
+                free[blocked] = False
+                continue
+            moving = dq != 0
+            if np.any(moving):
+                bound = np.where(dq[moving] > 0, upper[moving], lower[moving])
+                return dq * min(1., np.min((bound - q[moving]) / dq[moving]))
+            break
+        return np.zeros(6)
+
+    def command(self, seed_q_deg, requested_tcp_mm_deg, *, measured_q_deg, measured_tcp_mm_deg,
+                translation_active, rotation_step_rad, posture=True, step_error=None):
+        """Return wire-precision joint positions and FK for this operator increment.
+
+        rotation_step_rad is the current base-frame increment, independent of
+        any orientation error accumulated on earlier samples.
         """
-        seed = _six(seed_q_deg)
+        seed = self._seed_radians(_six(seed_q_deg))
         target = _six(requested_tcp_mm_deg)
-        observed = _six(measured_tcp_mm_deg)
-        q = np.deg2rad(_six(measured_q_deg))
-        goal_rotation = rpy_matrix(np.deg2rad(target[3:]))
-        ack_position, ack_rotation, ack_jac = self._fk(self._seed_radians(seed))
-        position = target[:3] / 1000.
-        # A held ACK is already the servo setpoint. This also preserves the
-        # initial neutral hold across SDK/MDH coordinate rounding differences.
-        if (np.max(np.abs(position - ack_position)) < 1e-9
-                and np.max(np.abs(ack_rotation - goal_rotation)) < 1e-9):
-            candidate = seed
-        else:
-            jac = ack_jac if np.array_equal(seed, measured_q_deg) else self._fk(q)[2]
-            error = np.r_[position - observed[:3] / 1000.,
-                          _rotvec(goal_rotation @ rpy_matrix(np.deg2rad(observed[3:])).T)]
-            # Advance only one existing TCP-rate period towards the absolute
-            # reference. A single scale retains the balance of translation and
-            # orientation when a persistent orientation error needs restoring.
-            error /= max(1., np.linalg.norm(error[:3]) / self.max_translation,
-                         np.linalg.norm(error[3:]) / self.max_rotation)
-            weights = np.array([1., 1., 1., self.tilt_weight, self.tilt_weight, self.yaw_weight])
-            weighted_jac = weights[:, None] * jac
-            # Working near either end costs more motion for the same task.
-            # This finite, symmetric cost applies to every axis. It exerts no
-            # centering torque at rest and introduces no extra joint boundary.
-            relative = (q - self.midpoint) / self.half_range
-            joint_cost = self.joint_weight * (1. + self.range_weight * relative**4)
-            hessian = weighted_jac.T @ weighted_jac + np.diag(joint_cost**2)
-            rhs = weighted_jac.T @ (weights * error)
-            delta = _box_quadratic(hessian, rhs, self.low - q, self.high - q)
-            candidate = np.rad2deg(q + delta)
+        step = np.asarray(rotation_step_rad, dtype=float)
+        turning = bool(np.any(step))
 
-        def encode(joints):
-            wire = self._wire_joints(joints).astype(float)
+        def encode(q):
+            wire = self._wire_joints(np.rad2deg(q)).astype(float)
             return wire, self.pose(wire, reference_tcp=target)
 
-        wire, pose = encode(candidate)
-        error_reason = step_error(pose) if step_error is not None else None
-        if not error_reason:
-            return wire, pose
-        # Nonlinear FK, wire rounding or servo lag can put the new target beyond
-        # the last ACK's TCP budget. Find a feasible point on the same joint step.
-        best = encode(seed)
-        if hold_error := step_error(best[1]):
-            raise NoContinuousIK(hold_error)
-        lo, hi = 0., 1.
-        for _ in range(10):
-            fraction = (lo + hi) / 2
-            trial = encode(seed + fraction * (candidate - seed))
-            if step_error(trial[1]):
-                hi = fraction
-            else:
-                best, lo = trial, fraction
-        if lo == 0.:
-            raise NoContinuousIK(error_reason)
-        return best
+        if not translation_active and not turning:
+            held = encode(seed)
+            if step_error is not None and (reason := step_error(held[1])):
+                raise NoContinuousIK(reason)
+            return held
+
+        measured = np.deg2rad(_six(measured_q_deg))
+        observed = _six(measured_tcp_mm_deg)
+        _, _, jac = self._fk(measured)
+        xyz_step = (target[:3] - observed[:3]) / 1000. if translation_active else np.zeros(3)
+        angular_weight = self.max_translation / self.max_rotation if turning else self.zero_spin_weight
+        task = np.vstack((jac[:3], angular_weight * jac[3:]))
+        residual = np.r_[xyz_step, angular_weight * step]
+        cost = self._joint_cost(measured)
+        hessian = task.T @ task + np.diag(cost**2)
+        delta = _box_quadratic(hessian, task.T @ residual, self.low - measured, self.high - measured)
+        primary = measured + delta
+        if not translation_active:
+            # Keep the accepted TCP point under a pure turn. Nonlinear FK also
+            # matters when the measured arm lags the preceding command.
+            ack_position = self._fk(seed)[0]
+            primary = self._on_position(primary, ack_position, self.low, self.high)
+            if primary is None:
+                raise NoContinuousIK("No local turn at the accepted TCP position")
+
+        base = encode(primary)
+        if step_error is not None and (reason := step_error(base[1])):
+            best = encode(seed)
+            if hold_error := step_error(best[1]):
+                raise NoContinuousIK(hold_error)
+            lo, hi = 0., 1.
+            for _ in range(10):
+                fraction = (lo + hi) / 2.
+                trial_q = seed + fraction * (primary - seed)
+                if not translation_active:
+                    trial_q = self._on_position(trial_q, ack_position, self.low, self.high)
+                trial = encode(trial_q) if trial_q is not None else None
+                if trial is None or step_error(trial[1]):
+                    hi = fraction
+                else:
+                    best, lo = trial, fraction
+            if lo == 0.:
+                raise NoContinuousIK(reason)
+            base = best
+
+        if turning or not posture:
+            return base
+        q = np.deg2rad(base[0])
+        position, rotation, jac = self._fk(q)
+        desired = rpy_matrix(np.deg2rad(target[3:]))
+        try:
+            error = _rotvec(desired @ rotation.T)
+        except NoContinuousIK:
+            return base
+        amplitude = np.linalg.norm(error)
+        if amplitude < 1e-9:
+            return base
+        error *= min(1., self.max_rotation / amplitude)
+        # The secondary task may spend spare joint travel without reducing the
+        # primary solution's minimum *normalised* distance to a joint limit.
+        # The surveyed joint bounds for operator motion are unchanged.
+        relative = (q - self.midpoint) / self.half_range
+        radius = np.max(np.abs(relative))
+        lower = np.where(relative == -radius, q, self.midpoint - radius * self.half_range)
+        upper = np.where(relative == radius, q, self.midpoint + radius * self.half_range)
+        correction = self._posture_step(q, error, jac, lower, upper)
+        if not np.any(correction):
+            return base
+        # The third row is world vertical expressed in tool coordinates. Its
+        # chord distance measures inclination relative to the *requested* pose,
+        # independent of any unknown physical Mark7 axis or a world yaw.
+        inclination_error = np.linalg.norm(rotation[2] - desired[2])
+        for fraction in (1., .5, .25, .125):
+            proposal = self._on_position(np.clip(q + fraction * correction, lower, upper), position, lower, upper)
+            if proposal is None:
+                continue
+            result = encode(proposal)
+            achieved = rpy_matrix(np.deg2rad(result[1][3:]))
+            if np.linalg.norm(achieved[2] - desired[2]) > inclination_error:
+                continue
+            # A rejected optional candidate must never replace or fault the
+            # already validated primary. Workspace validation can raise at a
+            # boundary after the joint command is rounded to float32.
+            if step_error is not None:
+                try:
+                    if step_error(result[1]):
+                        continue
+                except ValueError:
+                    continue
+            return result
+        return base

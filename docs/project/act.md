@@ -2,19 +2,48 @@
 
 Capstone ACT는 [공식 Neuromeka IL](https://github.com/neuromeka-robotics/neuromeka-il/tree/6d3e1bb9bfe7e4886f83141c443df39f7078fad0) `6d3e1bb9bfe7e4886f83141c443df39f7078fad0`의 Task Absolute 파이프라인을 사용합니다. Xbox는 SpaceMouse 입력 계약으로, Mark7은 공식 그리퍼 호출 계약으로 연동합니다. RGB Recorder는 RealSense 컬러 스트림만 엽니다. 기존 QP Teleop과 ROS Workspace는 Base용으로 유지합니다. 오프라인 검증과 운영자가 수행한 실물 검증 결과를 단계별로 기록합니다.
 
-## 절대 자세 피드백 QP 시험과 데이터 수집
+## 이동 우선 QP 시험과 데이터 수집
 
 ```bash
 ./scripts/bin/act record --gui --trial-qp
 ```
 
-기존 실측 TCP 병진 프로필을 사용한다. Xbox의 XYZ·Roll·Pitch·Yaw, 10단계 입력, 명목 20 Hz, SDK 비율 0.10/0.5, Home·P1은 기존 Joint Absolute 시험과 같다. 병진 중 사용자가 지정한 절대 자세와 실측 자세의 차이를 매번 반영한다. 베이스 수평축을 중심으로 기우는 회전 오차에 더 큰 비용을 주며, 사용자가 직접 지정한 기울기도 같은 방식으로 추종한다. Mark7의 손바닥 법선과 손가락 축은 미확인이다. SDK 제어기에서 조회한 관절 범위를 사용한다.
+Xbox XYZ·Roll·Pitch·Yaw를 조작하면 PC가 실측 관절에서 그 프레임의 병진·회전 증가량에 대응하는 관절 목표를 계산해 SDK Joint Absolute로 보낸다. 병진 중에는 먼저 수평 보조를 끈 경우의 관절해와 TCP 위치를 계산한다. 그 위치와 관절 여유를 유지하면서 사용자가 지정한 기울기를 개선할 수 있는 경우에만 자세 보조를 적용한다. 기울기는 베이스 수직 벡터를 목표·실제 TCP 좌표로 각각 표현해 비교한다. Mark7의 실제 손바닥 법선과 손가락 접촉점은 미확인이다. 수평면 내 방향은 밀릴 수 있다.
 
-1. GUI에서 QP 시험용 Dataset과 두 RGB 화면을 확인한다. 터미널에 `Incremental QP / Joint Absolute`가 표시되고 `ref_frame`, `tool_frame`이 기존 시험과 같이 모두 0인지 확인한다. Xbox 중립에서 **Share → Menu**로 시작한다.
-2. 1단계에서 짧게 병진한 뒤 놓아 잔여 이동을 확인한다. Roll·Pitch·Yaw를 조작해 원하는 파지 방향을 지정하고, 회전 입력을 놓은 채 양방향으로 병진해 실제 그리퍼 방향과 복원 동작을 확인한다. 경로가 막히면 반대 방향 입력에 대한 반응을 확인한다. 현장 작업 공간에서 실제 파지·이탈과 정지를 확인한다. 이상이 있으면 기존 **Share DISARM → 폐기** 절차를 사용한다.
-3. **Menu → 정지·DISARM 확인 → 저장** 후 `./scripts/bin/act dataset validate "$DATASET_ID"`로 짧은 Episode를 검증한다. 만족하면 같은 GUI와 Dataset에서 계속 수집한다. Episode 타이밍 JSON의 `joint_solver=incremental_qp`로 수집 방식을 식별한다. 공식 HDF5에서 `p_0`는 실측 TCP이고 `tele_abs_control_0`는 ACK된 float32 관절 목표의 FK다. 원래 요청 TCP, 실측 관절, 송신 관절, SDK 응답과 호스트 시각은 Trace에서 비교한다.
+직접 회전할 때는 자세 보조를 끈다. 새 회전 조작은 마지막 ACK 관절의 FK 자세에서 시작하고, 같은 입력을 유지하는 동안에는 기존 추종 오차 제한을 적용한다. 회전만 조작하면 마지막 ACK의 TCP 위치에서 회전한다. 완전 중립이면 다음 프레임부터 마지막 ACK 관절값을 그대로 보낸다. 실물은 이미 받은 명령까지 움직일 수 있다. 공식 Soft Stop, DISARM, 정체·통신 장애 처리와 두 RGB 카메라의 기록 경로는 기존 구현을 사용한다.
 
-SDK 3.4.2.2의 기존 주기별 `GetControlData`는 실측 `q`를 제공한다. 내부 `qdes`는 별도 `GetControlState`에서만 제공하므로 이 SDK의 Trace에서 `controller_qdes_deg`는 `null`이다. 프레임의 관측은 해당 프레임의 송신보다 먼저 일어난다. 관절 추종을 볼 때는 관측 직전에 ACK된 목표와 비교한다.
+1. QP용 Dataset과 두 RGB 미리보기를 확인한다. 터미널에 `Mobility QP / Joint Absolute`가 표시되고 `ref_frame`, `tool_frame`이 기존 시험과 같이 모두 0인지 확인한다. 원하는 시작 위치에서 Xbox 중립으로 **Share → Menu**를 누른다.
+2. 1단계에서 병진·입력 해제, 단독 및 병진과 동시 Roll·Pitch·Yaw를 확인한다. 손을 기울인 뒤 병진할 때와 중립일 때 각각 의도대로 움직이는지, 손끝 높이와 파지 방향이 실제 작업에 맞는지 확인한다. 이상이 있으면 기존 **Share DISARM → 폐기** 절차를 사용한다.
+3. **Menu → 정지·DISARM 확인 → 저장** 후 `./scripts/bin/act dataset validate "$DATASET_ID"`로 짧은 Episode를 검증한다. 정상이면 같은 GUI에서 이어 수집한다. 타이밍 JSON에는 `joint_solver=mobility_qp`가 남는다. 공식 HDF5의 `tele_abs_control_0`는 ACK한 관절 목표의 FK, `p_0`는 실측 TCP다. 원래 요청 TCP·관측 및 송신 관절·각 시각은 Trace에 남는다. SDK 3.4.2.2의 기존 `GetControlData`에 내부 `qdes`가 없어 `controller_qdes_deg`는 `null`이다.
+
+**View+A를 함께 쓸 때**에는 현장에서 해당 경로와 작업 셀 조건을 승인한 프로필을 명시한다. 아래 파일은 이 장비에 남아 있는 **Home → 작업 시작** 진입 후보이다. 도착·Idle과 DISARM 기록이 있고, 역방향 권한 목록은 비어 있다.
+
+```bash
+./scripts/bin/act record --gui --trial-qp --work-start-route .act_deploy/work-start.NvivujUB/entry.from-home.candidate.json
+```
+
+이 옵션은 해당 파일의 MoveJ 자세·속도·도착 허용오차와 진입·이탈 방향만 사용한다. 이 후보에서 **DISARM·Idle, Home ±0.5°**일 때 Xbox **View+A**로 직접 요청하면 기존 MoveJ 5/5로 진입하고 도착 후 DISARM이다. 작업 시작에서 Home 또는 P1로 직접 나가는 권한은 이 파일에 없다. QP의 Share ARM은 작업 시작에 종속되지 않는다. 기존 작업 시작 전용 `--limits` 프로필을 직접 선택하면 그 프로필의 ARM 조건이 적용된다. [진입 Trace](../../.act_deploy/work-start.NvivujUB/entry.json) · [기존 수동 진입·이탈 절차](#작업-시작-자세의-수동-movej-승인)
+
+### 오프라인 이동 비교
+
+같은 시작 관절과 베이스 XYZ·회전 입력을 사용했다. 과거 저위 경로에서 요청은 XYZ **(−30.327, +388.716, 0) mm**였다. 현재 방식은 20 Hz에서 78개 증분으로, 팀 방식은 같은 3.90초 동안 같은 이동량이 되도록 30 Hz에서 117개 증분으로 계산했다. 팀 수치는 팀 목적함수·관절 상자 제약을 독립 계산한 값이다. 모든 결과는 송신 관절을 실제로 추종한다는 가정에서 같은 GA12 FK로 비교했다.
+
+| 같은 경로의 모델 결과 | 팀 QP | 새 QP 자세 보조 끔 | 새 QP 자세 보조 켬 |
+|---|---:|---:|---:|
+| +Y 진행량 (mm) | 388.434 | 388.125 | 388.124 |
+| 입력 방향 평균 속도 (mm/s) | 99.949 | 99.895 | 99.894 |
+| J1 순변위 (°) | +35.40 | +34.77 | +34.81 |
+| 목표 대비 최대 기울기 오차 (°) | 7.068 | 0.557 | 0.137 |
+
+같은 관절에서 보조 유무에 따른 단일 프레임의 FK 위치 차이는 최대 0.000052 mm였다. 보조를 켠 최종 XYZ는 (−32.688, +388.124, −0.119) mm다. 같은 시점의 작업 방향이 모두 같아지는 것은 아니다. 전체 자세 오차는 최대 31.66°였고 대부분 수평면 내 회전이었다. 관절 경로가 달라 J4 +165.9056°를 지나는 모델 +Y 위치도 보조를 끈 경우 347.11 mm, 켠 경우 345.42 mm였다. 이 각도는 과거 관측값이며 J4 안전 상한은 +175°다. 팀 모델은 자체 여유 설정 때문에 이 구간에서 J4 +164.66°를 유지했다. 팀의 15° 여유·45°/s와 SDK 비율을 새 프로필에 옮기지 않았다. 실제 J4·J6 추종과 SDK 내부 보간은 현장 확인 대상이다. [실물 입력 Trace](../../tmp/act/tracking-stall.tb7d2q9m/trace.json) · [제어식](../../scripts/act/joint_teleop.py)
+
+이전 단일 가중합 QP에서는 자세 오차를 줄일수록 같은 경로의 +Y 진행량이 100.69 mm에서 83.43 mm로 줄었다. 이번에는 사용자의 XYZ·회전 증분으로 먼저 관절 목표를 계산하고, 병진 중 남은 자유도에서만 자세 오차를 줄인다. 보조 가중치는 베이스 수평축 회전 0.36, 수직축 회전 0.10 m/rad다. 수직축의 비중을 줄여 사용자가 지정한 기울기를 우선했다. 자세 보조가 적용돼도 FK 위치가 같은지는 관절 명령을 SDK의 float32로 변환한 뒤 비교했다.
+
+이전 QP 실물 Trace 789프레임의 실측 상태와 입력 증가분을 고정해 재생했다. 조작 후 중립 331프레임에서 새 명령의 관절 변화는 모두 0°였다. 병진·회전 입력이 있는 403프레임의 QP·송신 정밀도 FK·기존 이동량 판정은 P50 0.58 ms, P95 1.49 ms였다. 이전 실물 프레임 간격 P95는 52.4 ms였다. 새 방식의 실물 속도와 주기는 아직 측정하지 않았다. SDK 비율은 기존 0.10/0.5, 명목 주기는 20 Hz다. 팀 실물의 30 Hz·0.8/1.0과 차이가 있다. [재생에 사용한 기존 실물 Trace](../../tmp/act/tracking-stall.1s3vhda7/trace.json)
+
+기존 전체 자세 IK는 `./scripts/bin/act record --gui --trial-joint`, 기본 운용은 `./scripts/bin/act record --gui`로 실행한다. 이전 절대 자세 피드백 QP의 구현과 기존 시험 명령은 Git 브랜치 `redesign/absolute-feedback-qp`의 `13af993`에 보존했다.
+
+### 이전 절대 자세 피드백 QP의 비교 기록 (13af993)
 
 **가중치 선정.** 병진 오차는 m, 회전 오차는 두 회전행렬 사이의 회전벡터(rad)로 계산한다. 수평축·수직축 회전 가중치가 각각 0.30/0.22, 0.36/0.25, 0.45/0.30 m/rad인 세 후보의 +Y 진행량과 최대 자세 오차는 100.69 mm·3.56°, 92.47 mm·2.79°, 83.43 mm·1.93°였다. 관절 증분 가중치도 함께 비교했다. 기존 자세 추종 감속이 시작되는 3°를 참고해 중간 후보를 선정했다. 실제 파지 허용각은 현장 확인 대상이다. 관절 증분 기본 비용 가중치는 0.008 m/rad이며 각 축의 정규화 위치 `u`(중앙 0, 양 끝 ±1)에 따라 `1 + 16u⁴`를 곱한다. 과거 분기 경계 999번에서 계수 0/4/16별 최대 관절 증분은 3.56/1.61/0.50°였다. 모든 관절에 같은 식을 적용하며 정지 중 중앙으로 되돌리는 항은 없다. [제어식](../../scripts/act/joint_teleop.py) · [기존 분기 경계 분석](teleop-path-comparison.md)
 

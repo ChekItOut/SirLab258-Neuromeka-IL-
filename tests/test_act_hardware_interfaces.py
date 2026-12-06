@@ -115,6 +115,28 @@ class XboxTests(unittest.TestCase):
         self.assertTrue(self.xbox.recording_active)
         self.assertTrue(self.xbox.motion_permitted)
 
+    def test_qp_manual_turn_uses_the_ack_pose_once_and_preserves_the_tracking_limit(self):
+        self.xbox.tracking_limit = TrackingLimit(15, 35, 3, 10)
+        self.start()
+        measured = [*POSE[:5], 20.]
+        self.xbox.last_acked_rpy = np.array(measured[3:])
+        negative_yaw = (0., 0., 0., 0., 1., 0., 0.)
+        angle = np.rad2deg(self.xbox.rotation_speed * self.xbox.control_dt)
+        first = self.poll(negative_yaw, pose=measured)["control"]
+        self.assertAlmostEqual(first[5], 20. - angle, places=4)
+        self.assertTrue(self.xbox.rotation_rebased)
+        second = self.poll(negative_yaw, pose=measured)["control"]
+        self.assertAlmostEqual(second[5], 20. - 2 * angle, places=4)
+        self.assertFalse(self.xbox.rotation_rebased)
+        self.poll(pose=measured)
+        # The last ACK is now substantially ahead of the feedback. A new outward turn still
+        # encounters the original tracking limit and cannot invoke the secondary task.
+        positive_yaw = (0., 0., 0., 0., -1., 0., 0.)
+        blocked = self.poll(positive_yaw, pose=POSE)["control"]
+        self.assertAlmostEqual(blocked[5], 20., places=4)
+        self.assertTrue(self.xbox.rotation_requested)
+        self.assertFalse(self.xbox.rotation_step_active)
+
     def test_6_individual_axes_and_trigger_signs(self):
         cases = [(1, -1, 0, 5), (0, -1, 1, 5), (2, 1, 2, 5), (3, 1, 2, -5),
                  (5, 1, 3, np.rad2deg(0.025)), (6, 1, 4, np.rad2deg(0.025)),

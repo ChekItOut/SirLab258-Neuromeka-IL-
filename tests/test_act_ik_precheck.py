@@ -83,6 +83,35 @@ class JointTeleopTests(unittest.TestCase):
             emitted = _pose_values(reference[:3]/1000., rotation, reference)
             np.testing.assert_allclose(emitted, reference, atol=1e-9)
 
+    def test_posture_uses_remaining_motion_only_during_translation(self):
+        from scripts.act.joint_teleop import IncrementalJointQP, _rotate, _rotvec
+
+        model = IncrementalJointQP(MODEL, LIMITS, max_translation_mm=10., max_rotation_deg=1.4325)
+        q = self.q
+        start = model.pose(q)
+        r0 = rpy_matrix(np.deg2rad(start[3:]))
+        desired = _rotate(np.deg2rad([4., 0., 0.])) @ r0
+        goal = _pose_values((start[:3] + [1., 0., 0.])/1000., desired)
+        kwargs = dict(measured_q_deg=q, measured_tcp_mm_deg=start, translation_active=True,
+                      rotation_step_rad=np.zeros(3))
+        _, primary = model.command(q, goal, posture=False, **kwargs)
+        _, assisted = model.command(q, goal, **kwargs)
+        self.assertGreater(primary[0] - start[0], .9)
+        np.testing.assert_allclose(assisted[:3], primary[:3], rtol=0, atol=.001)
+        def tilt_error(pose):
+            return np.linalg.norm(_rotvec(desired @ rpy_matrix(np.deg2rad(pose[3:])).T)[:2])
+        self.assertLess(tilt_error(assisted), tilt_error(primary))
+
+        # Explicit opposite roll overrides the stored orientation even while translating.
+        kwargs["rotation_step_rad"] = np.deg2rad([-.4, 0., 0.])
+        primary_q, both = model.command(q, goal, posture=False, **kwargs)
+        joint, _ = model.command(q, goal, **kwargs)
+        np.testing.assert_array_equal(joint, primary_q)
+        self.assertLess(_rotvec(rpy_matrix(np.deg2rad(both[3:])) @ r0.T)[0], 0)
+        kwargs["translation_active"] = False
+        _, turn = model.command(q, goal, **kwargs)
+        np.testing.assert_allclose(turn[:3], start[:3], rtol=0, atol=.001)
+
     def test_mixed_xyz_rotation_and_neutral_on_the_same_branch(self):
         pose = self.ik.pose(self.q, self.sdk)
         np.testing.assert_array_equal(self.ik.solve(self.q, pose), self.q)

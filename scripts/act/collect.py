@@ -3,7 +3,7 @@
 import argparse
 from contextlib import ExitStack, closing
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -45,6 +45,18 @@ def load_record_profile(limits_path, trial_direction):
         route = {"movej_exit_targets": ["home"]}
     spec["limits"]["arm_start"].update(route)
     return WORK_START_TRIAL, spec, replace(limits, arm_start=replace(start, **route))
+
+
+def load_work_start_route(path, limits, ip):
+    """Use only the selected robot's approved MoveJ settings in the general QP trial."""
+    from scripts.act.task_absolute import load_operation
+
+    route_spec, route_limits = load_operation(path)
+    if route_limits.arm_start is None or route_limits.home is None:
+        raise ValueError("The work-start route profile must define arm_start and home")
+    if ip != route_spec.get("devices", {}).get("ip"):
+        raise ValueError("The selected robot IP differs from the work-start route profile")
+    return replace(limits, home=route_limits.home, enable_p1=route_limits.enable_p1), route_limits.arm_start
 
 
 def _save_record_trace(trace, path, trial_direction, spec, clean_exit):
@@ -96,11 +108,13 @@ def _read_joint_model(sdk, limits, dt, profile, solver):
         sdk.config = config
     profile["joint_model"] = {"mdh": mdh, "joint_lower_limits": joint_limits["joint_lower_limits"],
                               "joint_upper_limits": joint_limits["joint_upper_limits"]}
-    if solver == "incremental_qp":
+    if solver == "mobility_qp":
         model = IncrementalJointQP(mdh, joint_limits, max_translation_mm=limits.linear_mm_s * dt,
                                    max_rotation_deg=limits.angular_deg_s * dt)
         profile["joint_absolute"]["weights_m_per_rad"] = {
-            "tilt": model.tilt_weight, "yaw": model.yaw_weight, "joint": model.joint_weight,
+            "operator_rotation": model.max_translation / model.max_rotation,
+            "zero_spin": model.zero_spin_weight, "joint": model.joint_weight,
+            "secondary_tilt": model.tilt_weight, "secondary_yaw": model.yaw_weight,
         }
         profile["joint_absolute"]["range_weight"] = model.range_weight
         return model
@@ -115,8 +129,10 @@ def main():
                         help="authorize one direction for this session at MoveJ 5/5; request motion on the Xbox")
     motion.add_argument("--trial-joint", dest="joint_solver", action="store_const", const="exact_ik",
                         help="use measured TCP input and PC IK with SDK Joint Absolute for this session")
-    motion.add_argument("--trial-qp", dest="joint_solver", action="store_const", const="incremental_qp",
-                        help="use measured TCP input and incremental QP with SDK Joint Absolute for this session")
+    motion.add_argument("--trial-qp", dest="joint_solver", action="store_const", const="mobility_qp",
+                        help="prioritize Xbox motion with incremental QP and SDK Joint Absolute")
+    parser.add_argument("--work-start-route", type=Path, metavar="PROFILE",
+                        help="with --trial-qp, use the field-approved View+A MoveJ routes from this profile")
     parser.add_argument("--ip", help="override devices.ip in the operation JSON")
     parser.add_argument("--xbox", help="override devices.xbox in the operation JSON")
     parser.add_argument("--share-code", type=int, help="override devices.share_code in the operation JSON")
@@ -130,6 +146,8 @@ def main():
     parser.add_argument("--release-trace", type=Path, metavar="NEW_JSON",
                         help="save bounded input, arm and Home diagnostics after the session closes")
     args = parser.parse_args()
+    if args.work_start_route is not None and args.joint_solver != "mobility_qp":
+        parser.error("--work-start-route requires --trial-qp")
     if not (args.gui or args.dataset or args.new_dataset is not None or args.run_dir):
         parser.error("choose --dataset, --new-dataset, --gui or --run-dir")
     if args.gui and args.run_dir:
@@ -155,6 +173,13 @@ def main():
         parser.error(f"{args.limits}: devices must be a JSON object")
     if args.trial_work_start_movej and args.ip not in (None, devices.get("ip")):
         parser.error("The work-start trial uses the robot IP in the built-in trial profile")
+    args.movej_work_start = None
+    if args.work_start_route is not None:
+        try:
+            limits, args.movej_work_start = load_work_start_route(args.work_start_route, limits,
+                                                                  args.ip or devices.get("ip"))
+        except (OSError, TypeError, KeyError, ValueError) as exc:
+            parser.error(f"{args.work_start_route}: {exc}")
     for option in ("ip", "xbox", "mark7_port"):
         value = getattr(args, option)
         if value is None:
@@ -282,6 +307,10 @@ def _record(args, run, spec, limits, dataset, writer, gui):
                     solver=args.joint_solver,
                     qdes_source="Pre-send GetControlData observation if available; SDK 3.4.2.2 omits qdes.",
                 )
+            if args.movej_work_start is not None:
+                profile["work_start_route"] = {"path": str(args.work_start_route.resolve()),
+                                               "home": asdict(limits.home), "enable_p1": limits.enable_p1,
+                                               "routes": asdict(args.movej_work_start)}
             trace = ReleaseTrace(profile=profile)
 
             def save_trace(exc_type, exc, traceback):
@@ -321,7 +350,8 @@ def _record(args, run, spec, limits, dataset, writer, gui):
         lock = ROOT / ".act_deploy/task_absolute.lock"
         with guarded_xbox_scheduler(config, robot=robot, xbox=xbox, mark7=mark7, limits=limits,
                                     lock_path=lock, camera=cameras, recording_timing=timing,
-                                    release_trace=trace, joint_controller=joint_controller) as session:
+                                    release_trace=trace, joint_controller=joint_controller,
+                                    work_start_route=args.movej_work_start) as session:
             if args.joint_solver:
                 state = session.latest_robot_state
                 frames = {key: state.get(key) for key in ("ref_frame", "tool_frame")}
@@ -340,7 +370,7 @@ def _record(args, run, spec, limits, dataset, writer, gui):
                 read_gui_key = lambda: _gui_key(gui, session, writer, args.dataset_root)
                 pending_signal = lambda: gui.pending_signal
             backend = {None: "Task Absolute", "exact_ik": "PC IK / Joint Absolute",
-                       "incremental_qp": "Incremental QP / Joint Absolute"}[args.joint_solver]
+                       "mobility_qp": "Mobility QP / Joint Absolute"}[args.joint_solver]
             print(f"Motion profile: {args.limits.resolve()} ({backend} SDK vel_ratio={limits.vel_ratio:g}, "
                   f"acc_ratio={limits.acc_ratio:g})\n"
                   f"DISARM on entry. Output: {run}. Share = ARM/DISARM; Menu = record/stop; s/e = save/discard.",
@@ -352,9 +382,10 @@ def _record(args, run, spec, limits, dataset, writer, gui):
                 print(f"Every Share ARM requires the work start. J1–J6 (deg) "
                       f"{list(limits.arm_start.joints_deg)}, ±{limits.arm_start.tolerance_deg:g}° per joint.",
                       flush=True)
-                if limits.home is not None:
-                    print(f"View+A = work start. Approved MoveJ origins: {len(limits.arm_start.movej_from_joints_deg)}. "
-                          f"Work-start exits: {', '.join(limits.arm_start.movej_exit_targets) or 'locked'}.", flush=True)
+            route = args.movej_work_start or limits.arm_start
+            if route is not None and limits.home is not None:
+                print(f"View+A = work start. Approved MoveJ origins: {len(route.movej_from_joints_deg)}. "
+                      f"Work-start exits: {', '.join(route.movej_exit_targets) or 'locked'}.", flush=True)
             with terminal_keys() as read_key:
                 ok = session.run(read_key, read_gui_key=read_gui_key, pending_signal=pending_signal)
             clean_exit = ok and session.phase == "disarmed" and session.stop_confirmed
