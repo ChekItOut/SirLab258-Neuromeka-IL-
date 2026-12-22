@@ -1,5 +1,6 @@
 # Capstone 문서
 
+- [프로젝트 최종 정리 및 Git 이력](../PROJECT_HISTORY.md)
 - [시스템과 독립 하드웨어 인터페이스](project/overview.md)
 - [설치, 설정 및 재구축](project/setup.md)
 - [명령어, 노드 및 카메라](project/cli.md)

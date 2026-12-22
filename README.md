@@ -1,5 +1,7 @@
 # Capstone
 
+[프로젝트 최종 정리](PROJECT_HISTORY.md)에서 초기 ROS 2 개발부터 ACT 모델 계보, 데이터셋, 텔레오프 변경과 실물 검증 결과를 확인할 수 있습니다.
+
 Indy7 ACT 데이터 수집은 프로젝트 루트에서 아래 명령으로 시작합니다. 기본 제어기는 팀 QP native이며, GUI에서 Dataset을 선택한 뒤 Xbox로 텔레오프하고 Home에서 녹화를 시작합니다. [Recorder 조작과 현장 확인](docs/project/act.md)
 
 ```bash
