@@ -5,6 +5,7 @@
 - [명령어, 노드 및 카메라](project/cli.md)
 - [Xbox 조작 및 실물 확인](project/teleop.md)
 - [공식 Neuromeka ACT 환경과 오프라인 검증](project/act.md)
+- [ACT 기능 및 실험 레지스트리](act/experiment_registry.md)
 
 ## 검증 기록
 

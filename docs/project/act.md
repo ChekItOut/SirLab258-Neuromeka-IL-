@@ -1,5 +1,7 @@
 # Neuromeka ACT 환경과 검증
 
+현재 운용 조합과 채택·보류·실패 이력은 [ACT 기능 및 실험 레지스트리](../act/experiment_registry.md)에서 관리한다.
+
 ## 기본 Recorder · 팀 QP native
 
 ```bash
@@ -305,7 +307,7 @@ bash tools/diagnostics/run_deploy_check.sh
 
 `scripts/act/mark7.py`는 Base의 `mark7.yaml`을 그대로 읽습니다. Base 인코더가 ROS 노드 안에 있으므로 필요한 11바이트 인코딩만 가져와 Base 패킷과 바이트 단위로 비교합니다. 포트 잠금과 115200 8N1을 유지합니다. 공식 Robot이 호출하는 두 메서드는 nonblocking FD에 동기 쓰기를 수행하여 오류를 호출자에게 전달합니다. `1=Open`, `0=Grasp`이고, 동일한 직전 쓰기 성공 명령은 생략합니다. 한 명령의 두 패킷을 모두 쓴 뒤에만 `last_written_command`를 갱신합니다. `gripper_pos`와 `is_grasping`은 `None`이며, 쓰기 성공은 물리 파지 성공을 뜻하지 않습니다.
 
-`create_xbox_scheduler()`는 공식 Scheduler 생성 중에만 `TeleopDataCollector(device=...)` 인자를 연결한 뒤 공식 팩토리와 설정 레지스트리를 복원합니다. 단일 로봇 초기화에만 사용합니다. `Robot.gripper_client`에 Mark7을 주입하며 Collector는 `gripper_command`만 기록합니다. `bind_local_mark7_policy()`는 로드된 공식 로컬 정책이 Absolute Task Space·이진 그리퍼이고 측정 그리퍼 입력을 요구하지 않을 때 연결합니다. 공식 로컬 모델이 필수 키로 넘기는 미지원 값은 배열 변환 후 결측값이 되며, 정책 입력 선택에서 제외됩니다. `observation.prev_gripper_command`는 사용할 수 있습니다. 추후 실물 호출자가 외부 데이터 경로, 공식 카메라 설정, 로봇·장치 경로와 소유권을 명시해야 합니다.
+`create_xbox_scheduler()`는 공식 Scheduler 생성 중에만 `TeleopDataCollector(device=...)` 인자를 연결한 뒤 공식 팩토리와 설정 레지스트리를 복원합니다. 단일 로봇 초기화에만 사용합니다. `Robot.gripper_client`에 Mark7을 주입하며 Collector는 `gripper_command`만 기록합니다. `bind_local_mark7_policy()`는 로드된 공식 로컬 정책이 Absolute Task Space·이진 그리퍼이고 측정 그리퍼 입력을 요구하지 않을 때 연결합니다. 공식 로컬 모델이 필수 키로 넘기는 미지원 값은 배열 변환 후 결측값이 되며, 정책 입력 선택에서 제외됩니다. `observation.prev_gripper_command`는 사용할 수 있습니다. ACT 실물 추론의 장치 설정과 소유권은 [v1 실물 추론 절차](#v1-실물-추론)를 따릅니다.
 
 ### 테스트와 실물 실행 전 항목
 
@@ -816,8 +818,7 @@ split을 지정합니다. 수집이 끝난 후 실행합니다.
 ./scripts/bin/act eval "$CHECKPOINT" "$WORK/processed_data/capstone_act_rgb_test/0.h5" "$WORK/offline-actions.npz"
 ```
 
-`WORK`는 전처리가 출력한 공식 학습 워크스페이스입니다. 오프라인 평가는 학습과 동일한 RGB resize 경로를 사용합니다.
-실물 정책 추론 명령은 제공하지 않습니다.
+`WORK`는 전처리가 출력한 공식 학습 워크스페이스입니다. 오프라인 평가는 학습과 동일한 RGB resize 경로를 사용합니다. 실물 추론에는 [별도 실행 절차](#v1-실물-추론)를 사용합니다.
 
 현장 승인 후 한 세션에서 DISARM으로 기존 Home과 P1의 승인 경로를 각각 확인합니다.
 승인된 작업 자세에서 첫 속도 단계로 바구니 접근·파지·이동·퇴피를 확인합니다.
@@ -831,3 +832,249 @@ split을 지정합니다. 수집이 끝난 후 실행합니다.
 레이아웃 변경 후 로컬 Tk 창에서 데이터셋 목록, 선택 후 Recorder 진입, 창 크기에 따른 두 가짜 RGB 영상의
 가로·세로 재배치와 종횡비 유지를 확인했습니다. 실카메라 프리뷰와 GUI 사용 중 기록 주기,
 정상 작업 범위·속도 및 Home/P1 실물 경로는 현장 검증 대기입니다.
+
+## ACT 학습 재개
+
+`act train`은 표준 ACT 학습의 마지막 epoch에 `weights/capstone_act_rgb/<실행 시각>/epoch-<누적 epoch>/`를 저장합니다. `--checkpoint-every 25`를 지정하면 누적 epoch가 25의 배수일 때도 저장합니다. 각 디렉터리의 `policy_last.ckpt`, `config.yaml`, `dataset_stats.pkl`은 공식 추론에서 그대로 읽을 수 있습니다. 별도의 `training_state.pt`는 optimizer, scheduler가 있을 때의 상태, 누적 epoch·step과 Python·NumPy·PyTorch·CUDA·DataLoader 난수 상태를 보관합니다. 한 epoch가 모두 끝난 상태를 저장하며, 입력·학습 설정과 가중치 파일의 일치 여부를 재개 시 확인합니다.
+
+`v3`처럼 가중치만 저장한 실행에서는 다음 학습을 공식 pretrained 옵션으로 시작합니다. 아래 명령의 `WORK`는 원래 학습에 사용한 전처리 디렉터리와 설정을 가리킵니다.
+
+```bash
+./scripts/bin/act train "$WORK" "+base.pretrained_ckpt_dir=$V3_CHECKPOINT_DIR" \
+  --checkpoint-every 25 train.num_epochs=100
+```
+
+이후에는 `training_state.pt`가 있는 epoch 디렉터리를 사용합니다. `train.num_epochs=25`는 저장된 epoch 이후 25 epochs를 뜻합니다. 기존에 사용한 다른 학습 설정은 같은 값으로 지정합니다.
+
+```bash
+./scripts/bin/act train "$WORK" --resume "$TRAINING_CHECKPOINT_DIR" \
+  --checkpoint-every 25 train.num_epochs=25
+```
+
+같은 전처리 파일과 배포된 학습 환경을 사용합니다. CUDA 연산의 결정성은 기존 PyTorch 및 GPU 설정에 따릅니다. 누적 step별 비교에 필요한 총손실·L1·KL은 실행 디렉터리의 `train-metrics.csv`에 기록합니다.
+
+## v1 실물 추론
+
+`act infer`는 CUDA에서 공식 로컬 `NN_policy`와 `NN_controller`의 추론 루프를 실행합니다. 기존 RGB 전용 `cam1/cam2`와 학습 로더의 OpenCV 224×224 resize를 사용하고, 공식 이진 그리퍼 출력을 Mark7에 연결합니다. `.act_deploy/operation.json`의 Indy7 IP·Home·Mark7 포트와 SDK 비율 **0.05 / 0.5**, 기존 카메라 설정의 시리얼, 명목 **30 Hz**를 사용합니다. 모델의 절대 TCP 목표는 공식 `MoveTeleL`에 위치 mm와 Euler deg로 전달됩니다. Xbox용 주기당 목표 변화량 검사는 텔레오프 경로에만 적용합니다. [추론 진입점](../../scripts/act/infer.py) · [공식 SDK Task Absolute](https://raw.githubusercontent.com/neuromeka-robotics/neuromeka-package/develop/python/neuromeka/indydcp3_channels/_control.py#L485-L492)
+
+### 현장 실행 전
+
+1. Conty에서 현재 툴 형상·부하, 공간 보호구역, 관절 한계, TCP 속도·힘 제한과 충돌 감지가 외부 Task Absolute에도 적용되는지 확인합니다. Dataset `95842424b6c1`의 Episode 13 수집 기록에서 `ref_frame`과 `tool_frame`은 각각 여섯 값 모두 0이었습니다. 현재 좌표계가 수집 당시와 일치하는지 확인합니다. [제조사 설정 조회 항목](#정상-운용-설정-준비) · [Episode 13 수집 Trace](../../tmp/act/tracking-stall.f472un_k/trace.json)
+2. Recorder·팀 제어기·다른 원격 제어 클라이언트를 종료합니다. 현장 절차로 수집 당시 Home에 준비하고 Mark7을 개방합니다. 공식 컨트롤러가 실행 직전 Home 관절 오차의 L2 노름 0.5° 이내를 요구합니다. 작업 공간을 비우고 운영자가 물리 비상정지 장치를 즉시 사용할 수 있는 위치를 확보합니다.
+3. 데스크톱의 대화형 터미널에서 아래 명령을 실행합니다. 초기 장치 연결 후 DISARM 상태에서 기다립니다. `2`는 명시적 ARM과 1회 실행을 요청합니다. 지정한 시간은 정책 루프에 적용됩니다. 첫 추론에서 5초만 실행하는 예입니다.
+
+```bash
+cd /home/sirlab2/minseo/capstone_act
+CKPT="$PWD/tmp/act/runs/v1-95842424b6c1-vYlHzdTh/train/weights/capstone_act_rgb/2026-12-07-00-00-52"
+./scripts/bin/act infer "$CKPT" --duration 5
+```
+
+### 정지와 확인
+
+- `0`, `q`, Ctrl+C는 DISARM 및 종료를 요청합니다. 정상 시간 종료는 공식 Soft Stop으로 마지막 ACK 목표를 유지한 뒤 `StopTeleOp`으로 넘어갑니다. DISARM·모드 이상·RPC 오류에는 목표 재송신 없이 정지를 요청합니다.
+- 기존 로컬 제어권 잠금, Idle·정지·빈 큐, Task Absolute 모드 확인, RPC deadline과 명령 ACK를 사용합니다. `StopTeleOp` 실패 시 `StopMotion(CAT2)`를 요청합니다. 터미널의 `DISARM confirmed` 또는 `CAT2 stop confirmed`와 현장 Idle·정지를 확인합니다. 이미 전송된 RPC는 deadline 이후에도 컨트롤러에서 처리될 수 있습니다. 정지 미확인·이상 동작·통신 상실 시 현장 물리 비상정지 절차를 사용합니다.
+- 오프라인에서 Episode 13의 첫 chunk `(1, 20, 10)`과 공식 큐가 소비하는 첫 10개 목표의 mm·Euler deg 형식과 회전 변환을 확인했습니다. 현장 Task Absolute 추종·실제 주기·정지 응답과 바구니 작업 성공 여부는 현장 시험 항목입니다.
+
+### 선택적 Action·TCP 기록
+
+기존 명령에 `--trace "$RUN/action-tcp.json"`을 추가하면 실제 관측 TCP와 속도, 정책 호출 시작·종료, chunk 갱신, `MoveTeleL` 목표와 송신·응답 시각을 기록합니다. 기존 파일을 덮어쓰지 않습니다. 제어 중에는 기존 관측과 SDK 응답만 메모리에 모으고 세션 종료 후 JSON에 씁니다. `soft_stop` 행은 마지막 목표의 정지용 재송신이며, 정책 주기를 계산할 때는 `policy` 행을 사용합니다.
+
+## v3 Temporal Ensembling 비교
+
+두 방식 모두 Dataset `95842424b6c1`로 학습한 v3 epoch 250 체크포인트와 정규화 통계를 읽습니다. 비교는 Chunk 20, 30 Hz, SDK 속도·가속 비율 `0.10 / 0.5`에서 진행합니다. [현장 실행 전 확인](#현장-실행-전)과 [정지 절차](#정지와-확인)는 두 방식에 공통입니다.
+
+- **Baseline**은 기존 `act infer`로 Chunk의 앞 10개 Action을 소비합니다. 평상시 `--vel-ratio`를 생략하면 기본 `0.05 / 0.5`가 적용됩니다.
+- **Temporal Ensembling**은 매 tick에 20개를 예측하고, 같은 실행 시각에 해당하는 예측을 오래된 순으로 가중 평균합니다. 가중치는 `exp(-0.01 × 순서)`입니다. 정규화된 위치, 회전 6D, 이진화 전 그리퍼 점수를 집계한 뒤 공식 위치 역정규화, 회전 디코더, Mark7 이진화와 Task Absolute 제어를 사용합니다. ARM마다 앙상블 이력을 초기화합니다. [원본 ACT](https://github.com/tonyzhaozh/act/blob/main/imitate_episodes.py#L225-L240) · [LeRobot 온라인 갱신](https://github.com/huggingface/lerobot/blob/main/src/lerobot/policies/act/modeling_act.py#L153-L235) · [실험 진입점](../../scripts/act/infer_temporal.py)
+
+대화형 터미널에서 공통 경로를 준비합니다.
+
+```bash
+cd /home/sirlab2/minseo/capstone_act
+source scripts/act/workspace.sh
+CKPT="$ACT_WORK/runs/v3-95842424b6c1-YOndjsjn/checkpoints/epoch-250"
+```
+
+Baseline 5초 비교 명령입니다.
+
+```bash
+RUN=$(mktemp -d "$ACT_WORK/field-infer-B-baseline.XXXXXXXX") &&
+  ./scripts/bin/act infer "$CKPT" --vel-ratio 0.10 --duration 5 --trace "$RUN/action-tcp.json"
+```
+
+Temporal Ensembling 5초 비교 명령입니다.
+
+```bash
+RUN=$(mktemp -d "$ACT_WORK/field-infer-B-temporal.XXXXXXXX") &&
+  act_check_commit &&
+  PYTHONPATH="$ACT_ROOT:$ACT_IL_REPO/deploy:$ACT_IL_REPO/train/nrmk_il/src" \
+    .venv_deploy/bin/python -B -m scripts.act.infer_temporal "$CKPT" \
+    --vel-ratio 0.10 --duration 5 --trace "$RUN/action-tcp.json"
+```
+
+실험 Trace에는 `inference_mode=temporal_ensembling`, 계수, 체크포인트의 소비 개수 10과 실행 소비 개수 1, tick별 집계 개수와 최종 그리퍼 명령이 기록됩니다. 실험에서 `chunk_start`는 매 tick의 새 예측을 표시합니다. 두 방식은 공통 접근 구간에서 목표 TCP의 스텝 변화, 누적 역방향 이동, 실측 순전진량과 속도 변화를 비교합니다.
+
+## v4-a 전체 작업 관절 Trace
+
+선반 왼쪽 구역 내 실제 바구니 위치에 맞춰 `BASKET`을 `left`, `center`, `right` 중에서 선택합니다. 이전 전체 작업과 같은 v4-a epoch 260, Temporal 0.01, Chunk 20, 30 Hz 및 SDK `0.10 / 0.5`를 사용합니다. [현장 실행 전 확인](#현장-실행-전)과 [정지 절차](#정지와-확인)는 기존과 같습니다.
+
+```bash
+cd /home/sirlab2/minseo/capstone_act
+source scripts/act/workspace.sh
+BASKET=center
+CKPT="$ACT_WORK/runs/v4-a-95842424b6c1-3iNqMUnf/checkpoints/epoch-260"
+RUN=$(mktemp -d "$ACT_WORK/field-infer-v4-a-full.XXXXXXXX") &&
+  act_check_commit &&
+  PYTHONPATH="$ACT_ROOT:$ACT_IL_REPO/deploy:$ACT_IL_REPO/train/nrmk_il/src" \
+    .venv_deploy/bin/python -B -m scripts.act.infer_temporal "$CKPT" \
+    --vel-ratio 0.10 --duration 60 --trace "$RUN/action-tcp.json" \
+    --basket-position "$BASKET" --trace-controller-state
+```
+
+기록된 Home과 열린 Mark7을 확인한 뒤 `2`로 ARM합니다. `0`, `q` 또는 `Ctrl+C`로 DISARM합니다. 정지 확인 뒤 실제 작업 결과를 `success`, `failure`, `unknown` 중 하나로 입력하고 중단 사유를 남깁니다. 판정은 작업자가 입력하며 실행기의 오류와 종료 상태는 별도로 저장됩니다. 정지를 확인할 수 없으면 입력 프롬프트 없이 Trace를 저장합니다. Baseline 비교는 `./scripts/bin/act infer`에 같은 인수를 사용합니다.
+
+- `--basket-position`은 기존 `GetControlData` 응답의 `q`(°), `qdot`(°/s), `op_state`, `locked_joint`를 TCP와 같은 `observation_host_s`의 행에 기록합니다. 같은 행의 `send_gate`에는 기존 송신 전 모드·드라이브 확인 결과와 호스트 시각이 들어갑니다. 이 옵션의 추가 RPC는 없습니다.
+- Temporal에서는 같은 tick의 최신 Chunk 슬롯 0을 `latest_raw_action`에 남깁니다. 정지 뒤 공식 변환을 적용해 `latest_prediction_tcp_mm_deg`와 `latest_prediction_gripper_command`도 기록합니다. 기존 `sdk_target_tcp_mm_deg`와 `gripper_command`가 앙상블을 거친 목표와 그리퍼 명령입니다. 기존 송신·ACK 필드로 실제 송신 여부를 확인합니다.
+- `--trace-controller-state`는 별도 작업에서 `GetControlState`의 `qdes`·`q`를 최대 약 5 Hz, `GetSafetyControlData`를 약 1 Hz로 읽습니다. 시작 전 `GetSafetyLimits`와 종료 후 정지·위반·보호 상태도 저장합니다. 추가 조회를 생략하려면 이 옵션만 뺍니다. 각 비동기 조회의 요청·응답 시각과 조회 실패는 `metadata.field_trial.sdk_diagnostics`에 남습니다. 사용 불가한 실시간 조회는 해당 스트림을 멈춥니다. SDK 상태 코드와 수치는 반환 원문 기준입니다. [이전 GA12 응답](../../tmp/act/ga12-investigation-status.json) · [SDK 상태 해석](teleop-investigation.md#ack-내부-목표-및-자세)
+
+분석할 때 작업자 판정과 바구니 위치가 있는 기록을 같은 조건끼리 묶습니다. 닫힘 명령 이후 실측 `X ≤ 460 mm`, `Z ≥ 650 mm`의 첫 관측을 운반 정렬 기준으로 삼습니다. 그 지점에 못 미친 기록은 인양·이탈 구간에서 비교합니다. 시연은 해당 지점 이후 3.84–4.44초에 J5가 0°를 통과했습니다. 시연의 `q_0`와 실물의 `observed_q_deg`를 같은 GA12 MDH에 넣어 Jacobian 최소 특이값과 축별 한계 여유를 계산하고, J4·J5·J6 및 `qdot`의 연속성을 함께 비교합니다. SDK의 `manipulability` 기본값 0만으로 특이점을 판정할 수 없습니다. `qdes`는 직전 ACK와 다음 송신 사이에 요청과 응답이 모두 들어간 표본만 그 목표와 대응시키고, 그 외에는 별도 시계열로 비교합니다. 저빈도 `qdes`에 나타나지 않은 순간 변화는 미확인으로 둡니다. [시연 Dataset](../../tmp/act/datasets/95842424b6c1/manifest.json) · [GA12 FK·Jacobian 구현](../../tmp/act/ga12-three-trace/analyze.py) · [기존 정체 분석](teleop-path-comparison.md)
+
+### v4-a Grasp 이후 행동 분기 분석
+
+**인양 지연과 운반 중 목표 분기, 실측 추종 정체가 각각 관측됐다.** v4-a epoch 260의 전체 작업 Trace 9개 중 정책 기록이 있는 8개는 모두 Temporal 0.01, Chunk 20, 30 Hz, Task Absolute `0.10 / 0.5`였다. `soft_stop`, SDK 미ACK 행 1개와 정책 행 0개인 실행 1개를 비교에서 제외했다. 각 실물 실행은 첫 `gripper_command=0` 행의 **TCP 송신 시각**으로 정렬했다. 그리퍼 호출은 TCP ACK 뒤에 이뤄지며 Mark7은 실제 파지·개도를 읽지 못한다. 이전 팀 ACT와 동일 조건으로 대조할 기록은 확보하지 못했다. [체크포인트](../../tmp/act/runs/v4-a-95842424b6c1-3iNqMUnf/checkpoints/epoch-260/checkpoint.json) · [기존 전체 경로](../../tmp/act/full-task-trace-comparison.G6zfEaOR/full-task-traces.pdf) · [공식 명령 순서](../../external/neuromeka-il/deploy/middle_level_controller/act_il/controller.py#L193) · [Mark7](../../scripts/act/mark7.py#L47)
+
+시연은 첫 닫힘 tick의 `gripper_done_host_s`로 정렬했다. 인양 시작은 닫힘 행의 Z보다 5 mm 이상 높은 상태가 0.2초 지속되는 첫 시각으로 잡았다. Z 650 mm 도달은 인양 구간을 비교하는 지표로, `X ≤ 460 mm` 및 `Z ≥ 650 mm`는 선반 이탈·운반 정렬 지표로 사용했다. 물체의 인양 완료와 Place 성공은 별도 기록이 필요하다. 아래 시각은 닫힘 기준이다.
+
+| 비교 지표 | v4-a 실물 8회 | 시연 15개 (Train 14·검증 1) |
+|---|---:|---:|
+| 실측 X=450 mm부터 닫힘까지 | 10.02–12.10초 | 9.85–12.36초 |
+| 인양 시작 | 송신 목표 2.30–3.31초, 실측 2.39–3.33초 | ACK 목표 1.94–2.57초, 실측 2.00–2.64초 |
+| 실측 Z 650 mm 도달 | 3.60–4.80초 | 3.20–3.87초 |
+| 실측 선반 이탈 | 8.87–11.51초, 1회는 기록 종료까지 미도달 | 8.05–9.35초 |
+| 닫힘 후 2초간 닫힘 행 대비 최대 수평 변위 | 목표 4.1–10.5 mm, 실측 5.4–9.6 mm | 목표 ≤0.03 mm, 실측 ≤0.46 mm |
+| 배치 위치 부근 열림 명령 | 4회, 29.32–35.73초 | 15개, 27.58–30.55초 |
+
+**첫 지속 분기는 인양에서 검출됐다.** 닫힘 전 1초의 TCP 위치 RMS가 가장 가까운 세 쌍은 4.08, 5.33, 6.16 mm였다. 바구니 위치 라벨과 RGB가 없으므로 접근 궤적을 유사 조건의 대리 지표로 사용했다. 닫힘 행에서 세 쌍의 실측 위치 차이는 0.58–4.25 mm였고, +2초에는 실측 1.28–5.21 mm, 송신 목표 1.64–5.07 mm였다. 각자의 닫힘 시각에 맞춰 10 ms 간격으로 보간하고, 닫힘 후 10 mm 차이가 0.2초 지속되는 첫 시각을 비교했다. 가장 유사한 쌍 `4EmUKjGT` / `pbxAXuXF`는 실측 +3.15초, 목표 +3.65초였다. `8Z6dGHbb` / `rXE3axcU`는 목표 +3.06초, 실측 +3.12초였다. `dxLYIe7H` / `yeh8yzaY`는 접근 중에도 위치 차이가 있었고, 닫힘 후에는 목표 +2.38초, 실측 +2.47초에 다시 벌어졌다. 시각 차이는 임계값·주기·정렬에 의존한다. 이 기록에서 먼저 확인 가능한 계층은 송신 목표와 실측까지다. [4EmUKjGT](../../tmp/act/field-infer-v4-a-full.4EmUKjGT/action-tcp.json) · [pbxAXuXF](../../tmp/act/field-infer-v4-a-full.pbxAXuXF/action-tcp.json) · [8Z6dGHbb](../../tmp/act/field-infer-v4-a-full.8Z6dGHbb/action-tcp.json) · [rXE3axcU](../../tmp/act/field-infer-v4-a-full.rXE3axcU/action-tcp.json) · [dxLYIe7H](../../tmp/act/field-infer-v4-a-full.dxLYIe7H/action-tcp.json) · [yeh8yzaY](../../tmp/act/field-infer-v4-a-full.yeh8yzaY/action-tcp.json)
+
+**운반에서는 목표 정체와 추종 정체가 모두 있었다.** `VeMLbQae`의 +23–30초에는 목표와 실측이 배치 방향으로 거의 진행하지 않았고 위치 오차 중앙값/P95는 0.19/0.32 mm였다. `JCL4J8yn`은 Z 650 mm를 넘겼으나 닫힘 +15초에도 목표 X 809 mm·실측 X 826 mm로 이탈이 지연됐다. `8Z6dGHbb` / `rXE3axcU`는 거의 동시에 이탈했지만 닫힘 +14.32초에 목표 회전 간격이 5°를 지속해서 넘었고 실측은 +14.37초에 넘었다. 이후 `8Z6dGHbb`의 +28.00–38.77초에는 목표 323개가 ACK됐고, 실측 위치 범위의 대각선은 0.02 mm, 목표–실측 거리 중앙값/P95는 23.54/24.20 mm였다. `rXE3axcU`는 +29.32초에 배치 위치 부근에서 열림 명령을 냈다. ACK는 TCP의 실행 완료를 보장하지 않는다. 회전은 회전행렬 사이 각도로 계산했다. `8Z6dGHbb`의 접근 중 Euler 성분이 359.86° 바뀐 구간의 실제 목표 회전 거리는 0.15°였다. TCP 자세 표현의 래핑과 관절 IK 분기는 별도 관측이 필요하다. [목표 정체](../../tmp/act/field-infer-v4-a-full.VeMLbQae/action-tcp.json) · [선반 이탈 지연](../../tmp/act/field-infer-v4-a-full.JCL4J8yn/action-tcp.json) · [실측 정체](../../tmp/act/field-infer-v4-a-full.8Z6dGHbb/action-tcp.json) · [배치 위치 도달](../../tmp/act/field-infer-v4-a-full.rXE3axcU/action-tcp.json)
+
+닫힘 후 0–2초에는 각 실행의 목표–실측 위치 오차 중앙값이 0.45–1.04 mm여서 지속 추종 정체가 공통으로 나타난 구간은 없었다. 이탈 시각을 다시 맞춰도 `4EmUKjGT` / `pbxAXuXF`는 이탈 +2초에 실측 TCP가 29.51 mm 벌어졌고, `8Z6dGHbb` / `rXE3axcU`는 이탈 +8초에 실측 자세가 33.18° 벌어졌다. 단계 시작 시차에 더해 후속 경로와 회전 차이가 남았다. 오차가 이후 관측과 예측을 통해 증폭되는 Compounding Error와 일치하는 양상이지만, 기존 기록에는 해당 입력으로 다음 추론을 재생할 자료가 없다. [첫 번째 비교 쌍](../../tmp/act/field-infer-v4-a-full.4EmUKjGT/action-tcp.json) · [상대 실행](../../tmp/act/field-infer-v4-a-full.pbxAXuXF/action-tcp.json)
+
+#### 결정성과 시연 대조
+
+- **결정성 및 입력 민감도.** 공식 `NN_policy`와 `select_action`은 `eval()`을 적용한다. 배포 입력에 정답 `action`이 없어서 VAE는 32차원 `z=0`을 사용한다. 저장된 검증 Episode 13과 Train Episode 14에서 닫힘 −5, 0, +30, +75 tick의 관측과 이전 그리퍼 명령을 각각 고정해 CPU에서 5회씩 재생했다. raw Chunk `(1, 20, 10)`의 최대 절대차는 8개 관측 모두 0이었고 Dropout은 비활성 상태였다. CUDA 직접 반복은 GPU 미노출로 확인하지 못했다. 이전 명령만 반전하면 슬롯 0 TCP가 0.16–4.73 mm, cam2만 직전 tick 이미지로 바꾸면 0.38–4.33 mm 바뀌었다. 검증 닫힘 tick에서 후자의 raw 닫힘 판단은 유지됐고 열림 점수는 0.058→0.237이었다. 입력 민감도의 오프라인 예이며 실물 입력 변동 폭은 미확인이다. [공식 정책](../../external/neuromeka-il/deploy/middle_level_controller/act_il/model.py#L76) · [공식 큐](../../external/neuromeka-il/train/nrmk_il/src/nrmk_il/policies/ACT/modeling_act.py#L92) · [VAE](../../external/neuromeka-il/train/nrmk_il/src/nrmk_il/policies/ACT/modeling_act.py#L397) · [저장 관측 재사용 코드](../../tools/diagnostics/act_startup.py#L25)
+- **Chunk와 단계 전환.** 동일 저장 관측 및 시연의 이전 그리퍼 명령으로 만든 raw Chunk 시퀀스에서 최신 슬롯 0, Temporal 0.01, Baseline의 10개 소비를 비교했다. 검증 Episode 13의 닫힘 예측은 시연 대비 각각 −1, +6, +5 tick이고, Train Episode 14는 −4, 0, 0 tick이었다. Episode 13의 시연 닫힘 tick에서 동일 raw Chunk의 슬롯 0 점수 0.058(닫힘)이 Temporal 이력 적용 후 0.923(열림)이 됐고 TCP 목표는 8.20 mm 달라졌다. 시연 닫힘 tick에서 각 방식이 예측한 Z보다 5 mm 높은 목표의 첫 교차는 Episode 13에서 70/71/74 tick 뒤, Episode 14에서 70/71/72 tick 뒤였다. 두 저장 관측에서 Temporal의 인양 교차 변화는 최신 슬롯 대비 +1 tick이었다. 기존 검증 Episode 13 전체 재생에서도 자기 그리퍼 명령 피드백을 사용한 Temporal은 닫힘 +6 tick·열림 −8 tick, 누락·추가 전환 0회였다. 실물에서는 Temporal이 최근 20개 예측(최고 연령 19 tick)을 집계하고 Baseline은 최대 9 tick 전 관측의 Chunk를 소비한다. 이력이 전환을 바꿀 수 있으며, 비교한 실물 전체 작업은 모두 Temporal이라 두 처리 방식의 현장 영향은 미확인이다. [집계 코드](../../scripts/act/infer_temporal.py#L14) · [기존 검증 평가](../../tmp/act/runs/v4-a-95842424b6c1-3iNqMUnf/eval.json)
+- **시연 일관성과 분포 차이.** cam2 첫 RGB의 바구니 손잡이 표식 위치를 2D 대리값으로 사용했다. 유사 위치 세트 Episode 0–4(가로 141–145 px)와 5·7·8·9(133–135 px)의 닫힘 시 실측 TCP 간 최대 간격은 각각 15.79/13.95 mm, 회전은 1.06/0.82°였다. 두 세트의 닫힘→인양 시작은 2.10–2.50/2.14–2.57초였다. 전체 시연의 인양 시작→Z 650 mm 구간은 수평 변위 0.8 mm 미만, 회별 Z 속도 중앙값 92–97 mm/s였고, 선반 이탈 높이는 Z 662–714 mm였다. 운반 정렬 +4초에는 두 세트의 시연 쌍 간 위치 차이 중앙값이 31.52/36.70 mm였다. 인양은 비교적 일정했고 운반 경로 편차가 컸다. 실물의 닫힘 직후 수평 이동과 달리 시연에서는 이전 명령이 닫힘인 동안 실측 TCP와 관절이 거의 고정됐다. 선반 이탈 +8초에 시연의 닫힘 대비 회전은 65–73°였으나 `pbxAXuXF`는 약 4°, `VeMLbQae`는 약 17°였다. 실물의 TCP 경로·단계 진행은 시연 범위를 벗어났으며, 실제 모델 입력인 RGB·q·qdot의 결합 분포와 오차가 다음 추론을 악화시키는 인과관계는 확인할 수 없다. 시연은 팀 Joint Relative로 수집하고 배포는 Task Absolute를 사용했다. [Dataset](../../tmp/act/datasets/95842424b6c1/manifest.json) · [Epoch 260 입력과 Action 설정](../../tmp/act/runs/v4-a-95842424b6c1-3iNqMUnf/checkpoints/epoch-260/config.yaml) · [수집 데이터 계약](#팀-qp-원본과-act-데이터-계약)
+- **시간 정합성과 제어 관측.** 실물 닫힘 ±2초의 tick 간격 중앙값은 실행별 약 33.4 ms, 관측 응답→추론 시작 약 0.1 ms, 추론 4.9–5.7 ms, 추론 종료→TCP 송신 약 2.2 ms, 송신→ACK 약 0.6 ms였다. 시연의 같은 창에서 로봇 관측 응답과 두 카메라의 호스트 수신 차이 P95는 28.9/28.3 ms이며, 양 카메라 수신 차이 P95는 20.6 ms였다. 호스트 수신 시차로 물리 촬영 시차를 확인할 수 없다. 실물은 카메라별 최근 프레임을 가져오며 기존 Trace에 프레임 시각, q·qdot, SDK 내부 목표·모드, 최신 raw Chunk, Mark7 쓰기 시각과 물체 상태가 없다. Task Absolute 송신 직전 검사는 TCP 값을 검증하고 동일 좌표를 SDK에 전달한다. 시각 불일치, 그리퍼 명령과 물리 접촉 상태 불일치, 관절 분기·보호 정체의 시간 순서는 현장 기록이 필요하다. [카메라](../../scripts/act/recording_timing.py#L57) · [SDK 송신](../../scripts/act/infer.py#L191) · [검증](../../scripts/act/task_absolute.py#L157) · [시연 타이밍 예](../../tmp/act/datasets/95842424b6c1/timing/13.json)
+
+#### 다음 확인 순서
+
+1. 같은 실측 바구니 위치·Home에서 **기존 단일 v4-a Temporal**로 [위 현장 명령](#v4-a-전체-작업-관절-trace)을 2–3회 반복한다. `--trace`와 `--basket-position`으로 최신 슬롯 0·송신 목표·TCP·관절·판정을 함께 확보하고, 호스트 시각에 맞춘 영상에 실제 파지·슬립·놓임을 표시한다. 실측 정체를 진단하는 실행에는 `--trace-controller-state`도 붙여 `qdes`와 보호 상태를 수집한다.
+2. 최신 슬롯부터 이상이 나오면 해당 관측·그리퍼 명령을 기준으로 시연의 유지·인양·이탈 후 회전·운반을 비교한다. 슬롯 0과 송신 목표 사이에서 분기하면 동일 관측으로 Chunk를 재생해 Temporal 이력과 Baseline 소비를 대조한다. 이때 기존 Trace에 없는 두 카메라의 프레임 번호·호스트 수신 시각, 정책에 사용된 RGB, Mark7 쓰기 완료 시각, raw Chunk 20개를 분기 전후로만 추가 확보한다. 목표를 ACK하고도 실측이 멈추면 시연과의 관절·IK·보호 상태 비교를 우선한다.
+3. **단일 ACT 유지가 우선이다.** 반복 기록에서 인양 목표 생성 또는 이탈 후 회전이 지속적으로 불안정하면 동일 위치의 시연과 구간별 데이터 커버리지를 먼저 개선한다. 실제 파지·인양을 확인할 수 있는 전환 신호가 확보된 뒤 필요시 명시적 단계 전환을 비교한다. Pick / Place 별도 모델은 전환 상태에서의 입력 분포와 인계 실패까지 포함한 전 작업 성공률을 검증할 수 있을 때 후속 후보로 둔다.
+
+## 출발 구간 샘플링 A/B
+
+기존 v3 epoch 250 가중치와 정규화 통계를 공유한다. `v4-a`는 공식 전역 셔플을 사용하고, `v4-b`는 Train 각 Episode의 첫 10개 시작 인덱스를 매 epoch 다섯 번 사용한다. B의 나머지 자리는 다른 시작 인덱스를 비복원 추출해 채운다. split, 시드 0, 학습률·백본 학습률 `1e-5`, weight decay `1e-4`, 배치 128, 초기화한 AdamW 및 공식 ACT 손실을 공유한다. 두 실행 모두 10 epoch·1,630 update로 누적 epoch 260·42,380 step에서 종료한다. [오프라인 결과 및 상태](../act/experiment_registry.md#baseline에-선택적으로-연결되는-기능)
+
+프로젝트 루트의 같은 Bash 셸에서 아래를 준비한다.
+
+```bash
+source scripts/act/workspace.sh
+act_check_commit
+V3="$ACT_WORK/runs/v3-95842424b6c1-YOndjsjn"
+AB="$ACT_WORK/runs/startup-sampling.3iNqMUnf"
+SUFFIX="${AB##*.}"
+TRAIN_PYTHONPATH="$ACT_ROOT:$ACT_IL_REPO/train:$ACT_IL_REPO/train/nrmk_il/src"
+EVAL_PYTHONPATH="$ACT_ROOT:$ACT_IL_REPO/deploy:$ACT_IL_REPO/train/nrmk_il/src"
+set -o pipefail
+```
+
+현재 실행의 `run.sh`는 두 모델을 순차 학습한다. 실행 결과 경로는 `runs/v4-{a,b}-95842424b6c1-3iNqMUnf`이며 각 모델의 `run.json`, Hydra 설정, `checkpoints/train-metrics.csv`, 완료 기록을 보존한다. 새 실험은 새 고유 식별자를 사용한다. [실행 매니페스트](../../tmp/act/runs/startup-sampling.3iNqMUnf/pair.json)
+
+```bash
+bash "$AB/run.sh"
+```
+
+개별 모델을 별도 실행할 때는 새 출력 디렉터리를 지정한다.
+
+```bash
+PYTHONPATH="$TRAIN_PYTHONPATH" "$ACT_VENV/bin/python" -Bu -m scripts.act.startup_training \
+  v4-a "$V3" "$ACT_WORK/runs/v4-a-95842424b6c1-NEW_RUN_ID"
+```
+
+진행 상태는 마지막으로 완료한 epoch와 종료 코드를 확인한다. 종료 코드 0은 성공을 뜻한다.
+
+```bash
+for model in v4-a v4-b; do
+  run="$ACT_WORK/runs/$model-95842424b6c1-$SUFFIX"
+  printf '%s\n' "$model"
+  [[ ! -f "$run/checkpoints/train-metrics.csv" ]] || tail -n 2 "$run/checkpoints/train-metrics.csv"
+  [[ ! -f "$AB/$model.exit" ]] || cat "$AB/$model.exit"
+done
+```
+
+학습 뒤 저장된 Episode 6·13·14의 첫 20개 관측으로 두 체크포인트를 비교한다. 각 JSON에는 첫 TCP 예측 및 오차, 출발 X 뒤쪽 목표의 tick 수·시간 적분, 위치·회전 오차의 중앙값·P95가 기록된다. `--full-gripper temporal`은 검증 Episode 13 전체를 한 번 재생하고 예측 그리퍼의 이전 값을 피드백해 닫힘·열림 전환과 전환 시점을 기록한다. 동일한 비교를 Baseline 10개 소비로 하려면 두 실행 모두 `--full-gripper baseline`을 사용한다. 저장 관측 재생은 로봇 수동·자동 제어 경로를 호출하지 않는다.
+
+```bash
+for model in v4-a v4-b; do
+  run="$ACT_WORK/runs/$model-95842424b6c1-$SUFFIX"
+  [[ -f "$run/completed.json" ]] || continue
+  PYTHONPATH="$EVAL_PYTHONPATH" "$ACT_ROOT/.venv_deploy/bin/python" -B -m tools.diagnostics.act_startup \
+    "$run/checkpoints/epoch-260" "$V3/train/processed_data" "$run/eval.json" \
+    --device cuda --full-gripper temporal
+done
+```
+
+A와 B의 결과를 기존 epoch 250의 기준값과 함께 본다. 출발 위치·자세 및 역방향 목표가 개선되고 전체 검증 시연의 불필요한 개폐가 늘지 않으면 다음 현장 비교 후보로 등록한다. 현재 검증 split은 Episode 한 개다.
+
+## 출발 구간 TCP 위치 손실 A/B
+
+`v5-a`와 `v5-b`는 모두 `v4-a` epoch 260의 가중치에서 시작한다. Dataset `95842424b6c1`, Train 0–12·14, 검증 13, 공식 전역 셔플, 배치 128, 시드 0, 학습률·백본 학습률 `1e-5`, weight decay `1e-4`, 부모 정규화 통계 및 새 AdamW를 공통으로 사용한다. 모델마다 10 epoch·1,630 step을 수행하면 누적 epoch 270·44,010 step이 된다. `v5-a`는 공식 손실을 사용한다. `v5-b`는 공식 손실에 `0.02 × 출발 구간 정규화 XYZ L1`을 더한다. 두 모델의 실행 기록과 체크포인트는 별도 경로에 저장한다. [실험 조건·가중치 근거](../act/experiment_registry.md#출발-구간-tcp-위치-손실)
+
+프로젝트 루트의 Bash에서 준비한다.
+
+```bash
+source scripts/act/workspace.sh
+act_check_commit
+V3="$ACT_WORK/runs/v3-95842424b6c1-YOndjsjn"
+PARENT="$ACT_WORK/runs/v4-a-95842424b6c1-3iNqMUnf/checkpoints/epoch-260"
+AB=$(mktemp -d "$ACT_WORK/runs/startup-loss.XXXXXXXX")
+SUFFIX="${AB##*.}"
+TRAIN_PYTHONPATH="$ACT_ROOT:$ACT_IL_REPO/train:$ACT_IL_REPO/train/nrmk_il/src"
+EVAL_PYTHONPATH="$ACT_ROOT:$ACT_IL_REPO/deploy:$ACT_IL_REPO/train/nrmk_il/src"
+printf 'Run group %s\n' "$AB"
+```
+
+아래 명령은 CUDA 학습을 두 모델에 순차 실행한다. 각 실행의 `run.json`에는 모델 ID, 부모·통계 해시, split, 설정과 손실 적용 여부가 기록된다. `v5-b`의 학습 CSV에는 `startup_l1`, `startup_weighted`, `startup_targets`, `startup_active`의 배치 평균이 추가된다. 미적용 배치는 각 항목에 0으로 집계된다. 공식 epoch 평균 손실은 `total_loss - startup_weighted`로 비교할 수 있다.
+
+```bash
+for model in v5-a v5-b; do
+  run="$ACT_WORK/runs/$model-95842424b6c1-$SUFFIX"
+  PYTHONPATH="$TRAIN_PYTHONPATH" "$ACT_VENV/bin/python" -Bu -m scripts.act.startup_training \
+    "$model" "$V3" "$run" --parent-checkpoint "$PARENT" >"$AB/$model.log" 2>&1 || break
+done
+```
+
+다른 터미널에서 확인한다면 환경 설정을 불러오고 위에서 출력된 `AB` 경로의 마지막 점 뒤 문자열을 `SUFFIX`에 지정한다.
+
+```bash
+for model in v5-a v5-b; do
+  run="$ACT_WORK/runs/$model-95842424b6c1-$SUFFIX"
+  [[ ! -f "$run/checkpoints/train-metrics.csv" ]] || tail -n 2 "$run/checkpoints/train-metrics.csv"
+  [[ ! -f "$run/completed.json" ]] || cat "$run/completed.json"
+done
+```
+
+세 모델을 같은 저장 관측에서 평가한다. 첫 20 tick은 Episode 6·13·14에 대해 최신 예측, 공식 10개 소비, Temporal로 각각 비교한다. 전체 Episode 13은 Temporal 결과의 위치·자세 오차와 그리퍼 전환을 기록한다. 전체 재생에서 카메라·관절 관측은 저장값을 사용하고 직전 그리퍼 명령은 예측을 피드백한다. 출력은 해당 A/B 그룹에 한 번씩 저장한다.
+
+```bash
+for model in v4-a v5-a v5-b; do
+  ckpt="$PARENT"
+  if [[ "$model" != v4-a ]]; then
+    ckpt="$ACT_WORK/runs/$model-95842424b6c1-$SUFFIX/checkpoints/epoch-270"
+  fi
+  PYTHONPATH="$EVAL_PYTHONPATH" "$ACT_ROOT/.venv_deploy/bin/python" -B -m tools.diagnostics.act_startup \
+    "$ckpt" "$V3/train/processed_data" "$AB/$model.eval.json" \
+    --device cuda --full-gripper temporal || break
+done
+```

@@ -11,10 +11,11 @@ Usage: ./scripts/bin/act COMMAND [ARGS]
   preprocess  Stage and preprocess selected train/validation/test datasets
   train       Train in a prepared official workspace
   eval        Run offline checkpoint inference on a processed episode
+  infer       Run the official local ACT controller after operator ARM
 USAGE
         exit 0
         ;;
-    record|replay-joint|dataset|preprocess|train|eval) command_name="$1"; shift ;;
+    record|replay-joint|dataset|preprocess|train|eval|infer) command_name="$1"; shift ;;
     *) printf 'Unavailable ACT command: %s\n' "$1" >&2; exit 2 ;;
 esac
 
@@ -38,7 +39,7 @@ case "$command_name" in
         ;;
     train)
         if [[ $# == 0 || "$1" == --help || "$1" == -h ]]; then
-            printf 'Usage: ./scripts/bin/act train PREPARED_WORKSPACE [Hydra overrides]\n'
+            printf 'Usage: ./scripts/bin/act train PREPARED_WORKSPACE [--resume CHECKPOINT_DIR] [--checkpoint-every EPOCHS] [Hydra overrides]\n'
             exit 0
         fi
         work="$(realpath -e -- "$1")"
@@ -48,9 +49,10 @@ case "$command_name" in
             printf 'Use the workspace printed by act preprocess.\n' >&2
             exit 2
         fi
+        export ACT_TRAIN_CALLER_DIR="$PWD"
         cd "$work"
-        export PYTHONPATH="$work/nrmk_il/src"
-        exec "$ACT_VENV/bin/python" -B imitate.py --config-name capstone_act_rgb "$@"
+        export PYTHONPATH="$work:$work/nrmk_il/src:$ACT_ROOT"
+        exec "$ACT_VENV/bin/python" -B -m scripts.act.train --config-dir "$work/config" --config-name capstone_act_rgb "$@"
         ;;
     eval)
         if [[ $# == 0 || "$1" == --help || "$1" == -h ]]; then
@@ -61,5 +63,10 @@ case "$command_name" in
         export MPLBACKEND=Agg
         exec "$ACT_ROOT/.venv_deploy/bin/python" -B -m tools.diagnostics.deploy_check infer deploy \
             --device cpu --match-training-rgb "$@"
+        ;;
+    infer)
+        act_check_commit
+        export PYTHONPATH="$ACT_ROOT:$ACT_IL_REPO/deploy:$ACT_IL_REPO/train/nrmk_il/src"
+        exec "$ACT_ROOT/.venv_deploy/bin/python" -B -m scripts.act.infer "$@"
         ;;
 esac

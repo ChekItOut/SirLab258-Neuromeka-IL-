@@ -69,3 +69,20 @@ def bind_local_mark7_policy(controller, mark7):
     if measured.intersection(policy.policy.config.input_shapes):
         raise ValueError("The policy requires gripper sensors that Mark7 does not expose")
     bind_mark7(robot, mark7)
+
+
+def bind_training_rgb_resize(local_policy):
+    """Use the training loader's resize in the official RGB policy wrapper."""
+    import cv2
+    import numpy as np
+    import torch
+
+    shapes = local_policy.policy.config.input_shapes
+    (size,) = {tuple(shapes[key][-2:]) for key in local_policy.policy.expected_image_keys}
+    height, width = size
+
+    def resize(chw):
+        rgb = chw.permute(1, 2, 0).numpy().astype(np.uint8)
+        return torch.from_numpy(cv2.resize(rgb, (width, height))).permute(2, 0, 1).float()
+
+    local_policy.image_resize = resize

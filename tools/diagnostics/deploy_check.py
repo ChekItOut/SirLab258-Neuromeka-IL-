@@ -121,15 +121,9 @@ def infer(environment, checkpoint, episode, result, device="cuda", match_trainin
             model_config=MODEL_CONFIG(model_dir=str(checkpoint), device=device, success_threshold=1.0),
         ))
     if match_training_rgb:
-        import cv2
+        from scripts.act.integration import bind_training_rgb_resize
 
-        height, width = cfg["input_shapes"][image_keys[0]][-2:]
-
-        def resize_like_training(chw):
-            rgb = chw.permute(1, 2, 0).numpy().astype(np.uint8)
-            return torch.from_numpy(cv2.resize(rgb, (width, height))).permute(2, 0, 1).float()
-
-        local.image_resize = resize_like_training
+        bind_training_rgb_resize(local)
     assert local.control_mode == ControlMode.TASK_SPACE and local.gripper_mode == GripperMode.BINARY
     assert not local.policy.training
     assert local.policy.expected_image_keys == image_keys
