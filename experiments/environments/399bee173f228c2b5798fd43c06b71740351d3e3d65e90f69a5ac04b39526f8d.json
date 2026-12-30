@@ -1,0 +1,23 @@
+{
+  "layout": "unknown",
+  "basket": "unknown",
+  "contents": "unknown",
+  "cameras": {
+    "cam1": {
+      "serial": "317222074298",
+      "enable_depth": false
+    },
+    "cam2": {
+      "serial": "844212071939",
+      "enable_depth": false
+    }
+  },
+  "rgb": {
+    "width": 640,
+    "height": 480,
+    "fps": 60,
+    "format": "rgb8"
+  },
+  "robot": "Indy7",
+  "gripper": "Mark7"
+}

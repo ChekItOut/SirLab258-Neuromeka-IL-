@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "protocol": "field-v1",
+  "id": "055ccf57f5684fe89b1c7e0f5da316d4",
+  "zone": "L4",
+  "basket_position": "left",
+  "status": "error",
+  "result": null,
+  "started_at": "2026-12-29T12:42:06.365+09:00",
+  "started_host_s": 6031912.558913288,
+  "ended_at": "2026-12-29T12:42:07.015+09:00",
+  "ended_host_s": 6031913.208079888,
+  "termination": "session_error",
+  "controller_error": "Error(s) in loading state_dict for ACTPolicy:\n\tUnexpected key(s) in state_dict: \"model.handle_guidance.projection.weight\", \"model.handle_guidance.confidence.weight\", \"model.handle_guidance.confidence.bias\", \"model.handle_guidance.to_state.weight\", \"model.task_context.history.0.weight\", \"model.task_context.history.0.bias\", \"model.task_context.history.1.weight\", \"model.task_context.history.1.bias\", \"model.task_context.images.0.weight\", \"model.task_context.images.0.bias\", \"model.task_context.images.1.weight\", \"model.task_context.images.1.bias\", \"model.task_context.state.0.weight\", \"model.task_context.state.0.bias\", \"model.task_context.state.1.weight\", \"model.task_context.state.1.bias\", \"model.task_context.predict.0.weight\", \"model.task_context.predict.0.bias\", \"model.task_context.predict.1.weight\", \"model.task_context.predict.1.bias\", \"model.task_context.predict.3.weight\", \"model.task_context.predict.3.bias\", \"model.task_context.to_state.weight\", \"model.path_reference.paths\", \"model.path_reference.keys\", \"model.path_reference.motion.weight\", \"model.path_reference.waypoint.weight\". ",
+  "stop_confirmed": false,
+  "resources_released": false,
+  "safety_stop": null,
+  "command_error": null
+}

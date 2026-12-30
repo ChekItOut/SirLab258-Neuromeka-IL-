@@ -48,3 +48,8 @@ recordings/
 *.db3
 *.mcap
 rosbag2_*/
+
+# Local evaluation payloads. Small JSON records and generated Markdown are versioned.
+/experiments/traces/
+/experiments/**/.writing-*
+/.writing-*

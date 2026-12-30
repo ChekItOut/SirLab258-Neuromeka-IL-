@@ -63,24 +63,34 @@ class TemporalPolicy(_TracedPolicy):
         config.n_action_steps = 1
         self.policy.model.register_forward_hook(self._ensemble_output)
         self.latest_predictions = None
-        if trace is not None and trace.field is not None:
+        if trace is not None and trace.field is not None and trace.experiment is None:
             self.latest_predictions = []
             trace.export_predictions = self._export_latest_predictions
 
     def _ensemble_output(self, _model, _inputs, result):
         output, latent = result
         actions = output["actions"]
+        averaged = self.ensembler.update(actions)
+        if self.trace is not None and self.trace.experiment is not None and self.trace.current is not None:
+            self.trace.current.update(latest_raw_action=actions[0, 0].detach(),
+                                      ensembled_raw_action=averaged[0, 0].detach())
         if self.latest_predictions is not None and self.trace.current is not None:
-            # Keep the slot on the model device until the robot is stopped.
-            self.latest_predictions.append((self.trace.current, actions[0, 0].detach()))
-        return {**output, "actions": self.ensembler.update(actions)}, latent
+            # Keep predictions on the model device until the robot is stopped.
+            raw = actions[0] if self.trace.policy_inputs is not None else actions[0, 0]
+            self.latest_predictions.append((self.trace.current, raw.detach(), averaged[0, 0].detach()))
+        return {**output, "actions": averaged}, latent
 
     @torch.no_grad()
     def _export_latest_predictions(self):
         if not self.latest_predictions:
             return
-        rows, actions = zip(*self.latest_predictions)
-        latest = torch.stack(actions).unsqueeze(0)
+        rows, actions, averaged = zip(*self.latest_predictions)
+        raw = torch.stack(actions)
+        if self.trace.policy_inputs is not None:
+            for row, chunk, action in zip(rows, raw.cpu().tolist(), torch.stack(averaged).cpu().tolist()):
+                row.update(raw_action_chunk=chunk, ensembled_raw_action=action)
+            raw = raw[:, 0]
+        latest = raw.unsqueeze(0)
         for row, action in zip(rows, latest[0].cpu().tolist()):
             row["latest_raw_action"] = action
 
@@ -111,4 +121,4 @@ class TemporalPolicy(_TracedPolicy):
 
 
 if __name__ == "__main__":
-    main(policy_factory=TemporalPolicy)
+    main(temporal=True)

@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "protocol": "field-v1",
+  "id": "9ac70a015c3e4c8499985d1052b677a2",
+  "zone": "C6",
+  "basket_position": "center",
+  "status": "error",
+  "result": null,
+  "started_at": "2026-12-28T14:53:20.982+09:00",
+  "started_host_s": 5953387.175926977,
+  "checkpoint": "/home/sirlab2/minseo/capstone_act/tmp/act/runs/il-150datasets-v7-d8972519492c-u67le28o/checkpoints/epoch-120",
+  "model_id": "f897f7863a1841c9911ec39e8a014a24cd68b29868b30981fea21a5e418ef43f",
+  "config_id": "465bc0320cdde660b6840e04855f4a5ba726a3fc9087246b02a8dbeeb5aafb7e",
+  "environment_id": "399bee173f228c2b5798fd43c06b71740351d3e3d65e90f69a5ac04b39526f8d",
+  "revision_id": "e08cbcd1e4b1c6fe05b594afb530c884a127aba92db6af5524b258197e161a18",
+  "initial": {
+    "tcp_mm_deg": [
+      288.72372,
+      -3.4530578,
+      461.76715,
+      91.003525,
+      -90.50806,
+      89.00458
+    ],
+    "q_deg": [
+      0.008444037,
+      40.00844,
+      -129.99954,
+      90.00185,
+      0.00038071434,
+      90.506134
+    ],
+    "host_s": 5953390.574211956
+  },
+  "ended_at": "2026-12-28T14:53:26.695+09:00",
+  "ended_host_s": 5953392.888956702,
+  "termination": "controller_error",
+  "controller_error": "Task Absolute mode unconfirmed",
+  "stop_confirmed": true,
+  "resources_released": true,
+  "stop_started_s": 5953390.989994736,
+  "stop_finished_s": 5953390.991706512,
+  "ga12_drive_checks": true,
+  "safety_stop": null,
+  "command_error": null
+}

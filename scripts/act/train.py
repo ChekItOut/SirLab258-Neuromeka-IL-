@@ -1,6 +1,7 @@
 """Save and restore epoch-boundary state around the official ACT training loop."""
 
 import argparse
+from contextlib import nullcontext
 import csv
 from hashlib import sha256
 import json
@@ -21,6 +22,20 @@ import imitate
 
 STATE_FILE = "training_state.pt"
 WEIGHTS_FILE = "policy_last.ckpt"
+TRAINING_MODES = ("optimized", "original")
+
+
+def _training_mode(value):
+    mode = value if value is not None else os.environ.get("ACT_TRAINING_MODE", "optimized")
+    if mode not in TRAINING_MODES:
+        raise ValueError(f"Invalid ACT training mode {mode!r}. Choose optimized or original.")
+    return mode
+
+
+def add_training_mode(parser):
+    parser.add_argument("--training-mode", choices=TRAINING_MODES, type=_training_mode,
+                        default=os.environ.get("ACT_TRAINING_MODE", "optimized"),
+                        help="Training runtime only. Overrides ACT_TRAINING_MODE (default optimized).")
 
 
 def _sha256(path):
@@ -98,11 +113,14 @@ def _save_checkpoint(directory, epoch, state, policy):
     print(f"Saved training checkpoint at epoch {epoch}, step {state['step']} [{target}]", flush=True)
 
 
-def _train(original, options, bundle, resume, checkpoint_every, *, extra_metrics=(), **kwargs):
+def _train(original, options, bundle, resume, checkpoint_every, *, extra_metrics=(),
+           training_mode=None, **kwargs):
     config = kwargs["config"]
+    mode = _training_mode(training_mode)
     if config.dagger_mode or kwargs["success_dataloader"] is not None:
         if bundle is not None or checkpoint_every:
             raise ValueError("Training-state checkpoints are supported for the standard ACT behavior cloning loop")
+        print("ACT training mode: original (DAGGER or success detector)", flush=True)
         return original(**kwargs)
 
     loader = kwargs["train_dataloader"]
@@ -138,6 +156,13 @@ def _train(original, options, bundle, resume, checkpoint_every, *, extra_metrics
             initial_epoch = previous["cumulative_epoch"]
             initial_step = previous["cumulative_optimizer_step"]
 
+    # The runtime choice must not change the Hydra configuration or resume fingerprint.
+    optimized = mode == "optimized"
+    if optimized:
+        from .train_optimized import optimized_training
+        runtime = optimized_training(policy, loader)
+    else:
+        runtime = nullcontext(loader)
     detach, progress = imitate.detach_dict, imitate.update_pbar
     num_epochs = kwargs["train_config"]["num_epochs"]
     with (directory / "train-metrics.csv").open("x", newline="", buffering=1) as stream:
@@ -146,14 +171,26 @@ def _train(original, options, bundle, resume, checkpoint_every, *, extra_metrics
                          "continuation_optimizer_step", "total_loss", "reconstruction_l1", "kl_divergence",
                          *extra_metrics))
         sums = dict.fromkeys(("l1_loss", "kld_loss", *extra_metrics), 0.0)
+        pending = []
 
         def collect_metrics(values):
             summary = detach(values)
-            for key in sums:
+            if optimized:
+                # train_bc mutates its first detached values in place. Snapshot
+                # each pair now, then do the same ordered Python sums at epoch end.
+                pending.append(torch.stack((summary["l1_loss"], summary["kld_loss"])))
+            for key in (extra_metrics if optimized else sums):
                 sums[key] += float(summary.get(key, 0.0))
             return summary
 
         def epoch_finished(pbar, values):
+            if optimized:
+                if len(pending) != batches_per_epoch:
+                    raise RuntimeError("Unexpected ACT metric count at epoch boundary")
+                for l1, kl in torch.stack(pending).cpu().tolist():
+                    sums["l1_loss"] += l1
+                    sums["kld_loss"] += kl
+                pending.clear()
             completed = values["epoch"] + 1
             segment_steps = completed * batches_per_epoch
             epoch, step = initial_epoch + completed, initial_step + segment_steps
@@ -174,15 +211,31 @@ def _train(original, options, bundle, resume, checkpoint_every, *, extra_metrics
                 sums[key] = 0.0
             progress(pbar, {"epoch": epoch, "loss": loss})
 
-        imitate.detach_dict, imitate.update_pbar = collect_metrics, epoch_finished
-        try:
-            return original(**kwargs)
-        finally:
-            imitate.detach_dict, imitate.update_pbar = detach, progress
+        with runtime as active_loader:
+            kwargs["train_dataloader"] = active_loader
+            record = dict(training_mode=mode, **versions, initial_epoch=initial_epoch,
+                          initial_step=initial_step, batches_per_epoch=batches_per_epoch,
+                          matmul_tf32=torch.backends.cuda.matmul.allow_tf32,
+                          cudnn_tf32=torch.backends.cudnn.allow_tf32,
+                          compile_backbone=optimized, mmap=optimized, async_copy=optimized,
+                          deferred_metrics=optimized)
+            if optimized:
+                record.update(layout_optimization=False, triton_default_fp_fusion=0,
+                              backbone="resnet18", frozen_bn_precomputed=True)
+            with (directory / "training-runtime.json").open("x") as output:
+                json.dump(record, output, indent=2)
+                output.write("\n")
+            print(f"ACT training mode: {mode} [{directory / 'training-runtime.json'}]", flush=True)
+            imitate.detach_dict, imitate.update_pbar = collect_metrics, epoch_finished
+            try:
+                return original(**kwargs)
+            finally:
+                imitate.detach_dict, imitate.update_pbar = detach, progress
 
 
 def main():
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    add_training_mode(parser)
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--checkpoint-every", type=int, default=0)
     args, hydra_args = parser.parse_known_args()
@@ -206,7 +259,8 @@ def main():
             return base
 
         imitate.BaseConfig = reserve_checkpoint_dir
-        imitate.train_bc = lambda **kw: _train(original_train, settings, bundle, resume, args.checkpoint_every, **kw)
+        imitate.train_bc = lambda **kw: _train(original_train, settings, bundle, resume, args.checkpoint_every,
+                                               training_mode=args.training_mode, **kw)
         try:
             imitate.main.__wrapped__(config)
         finally:

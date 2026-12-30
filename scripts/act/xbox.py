@@ -262,12 +262,7 @@ class XboxDevice(BaseDevice):
         self.operational_team = operational
         p = controller.parameters
         self.SPEED_LEVELS = round(p["max_linear_step_mm"] / p["linear_step_delta_mm"])
-        if operational:
-            # 100 mm/s is between the old 97.5 and 105 mm/s settings. Keep
-            # the fractional starting point and the original +/- one-step buttons.
-            self.speed_level = (100. / p["control_hz"]) / p["linear_step_delta_mm"]
-        else:
-            self.speed_level = round(p["linear_step_mm"] / p["linear_step_delta_mm"])
+        self.speed_level = round(p["linear_step_mm"] / p["linear_step_delta_mm"])
         self.max_pos_speed = p["max_linear_step_mm"] * p["control_hz"] / 1000.
         self.max_rot_speed = p["angular_speed_rad_s"]
 

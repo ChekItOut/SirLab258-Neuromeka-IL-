@@ -9,7 +9,7 @@ Usage: ./scripts/bin/act COMMAND [ARGS]
   replay-joint  Replay recorded TCP goals through offline PC IK with no devices
   dataset     List, create, inspect or validate datasets
   preprocess  Stage and preprocess selected train/validation/test datasets
-  train       Train in a prepared official workspace
+  train       Train in a prepared workspace (optimized by default)
   eval        Run offline checkpoint inference on a processed episode
   infer       Run the official local ACT controller after operator ARM
 USAGE
@@ -39,7 +39,8 @@ case "$command_name" in
         ;;
     train)
         if [[ $# == 0 || "$1" == --help || "$1" == -h ]]; then
-            printf 'Usage: ./scripts/bin/act train PREPARED_WORKSPACE [--resume CHECKPOINT_DIR] [--checkpoint-every EPOCHS] [Hydra overrides]\n'
+            printf 'Usage: ./scripts/bin/act train PREPARED_WORKSPACE [--training-mode optimized|original] [--resume CHECKPOINT_DIR] [--checkpoint-every EPOCHS] [Hydra overrides]\n'
+            printf 'Default: optimized. Set ACT_TRAINING_MODE=original or pass --training-mode original for the original loop.\n'
             exit 0
         fi
         work="$(realpath -e -- "$1")"

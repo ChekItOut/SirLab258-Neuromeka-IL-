@@ -105,6 +105,7 @@ def save_record(path, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    train.add_training_mode(parser)
     parser.add_argument("mode", choices=(*MODEL_ALIASES, *MODEL_ALIASES.values(), *LOSS_MODELS, "check"))
     parser.add_argument("v3_run", type=Path)
     parser.add_argument("output", type=Path, help="New run directory, or a new JSON file for check")
@@ -195,7 +196,7 @@ def main():
             save_record(output / "run.json", dict(
                 model_alias=model_alias, mode=mode, dataset_id=source_run["dataset_id"],
                 sampling="first_10_per_episode_5x" if mode == "B" else "official_shuffle",
-                startup_loss=loss_config,
+                startup_loss=loss_config, training_mode=args.training_mode,
                 command_argv=command, cwd=str(Path.cwd()), pid=os.getpid(),
                 started_at=datetime.now().astimezone().isoformat(),
                 split_file=str(source / "splits.tsv"),
@@ -215,7 +216,8 @@ def main():
             with (patch.object(imitate, "forward_pass", partial(startup_loss.with_startup_loss, original_forward))
                   if use_loss else nullcontext()):
                 metrics = ("startup_l1", "startup_weighted", "startup_targets", "startup_active") if use_loss else ()
-                result = train._train(original_train, settings, None, None, 0, extra_metrics=metrics, **kwargs)
+                result = train._train(original_train, settings, None, None, 0, extra_metrics=metrics,
+                                      training_mode=args.training_mode, **kwargs)
             checkpoint_meta = checkpoint / "checkpoint.json"
             metadata = json.loads(checkpoint_meta.read_text())
             temporary = checkpoint / ".lineage.json"

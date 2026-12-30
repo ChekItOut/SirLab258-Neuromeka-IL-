@@ -8,6 +8,8 @@ Indy7 ACT 데이터 수집은 프로젝트 루트에서 아래 명령으로 시�
 ./scripts/bin/act record --gui
 ```
 
+실물 추론은 [기본 실물 추론 명령어](docs/act/experiment-record.md#기본-실물-추론-명령어)로 Temporal Ensembling과 정량 평가 기록을 함께 사용합니다. [모델별 실험 결과](EXPERIMENT_RECORD.md)
+
 ## ROS 2 Base
 
 Indy7, Mark7, Xbox QP Teleop, 상태 GUI, D435 두 대를 운용하는 독립 ROS 2 제어 Base입니다. Indy7 드라이버, Mark7, 카메라는 Xbox Teleop과 별도로 사용할 수 있습니다. ACT·VLA 등 상위 실험은 이 Base의 복제본에서 별도로 구성합니다.

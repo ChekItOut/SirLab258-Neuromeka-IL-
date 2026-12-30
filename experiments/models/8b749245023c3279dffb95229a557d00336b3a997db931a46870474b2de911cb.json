@@ -1,0 +1,71 @@
+{
+  "id": "8b749245023c3279dffb95229a557d00336b3a997db931a46870474b2de911cb",
+  "name": "il-150datasets-v4",
+  "run": "il-150datasets-v4-d8972519492c-9foefpg4",
+  "epoch": 120,
+  "step": 194760,
+  "checkpoint": "/home/sirlab2/minseo/capstone_act/tmp/act/runs/il-150datasets-v4-d8972519492c-9foefpg4/checkpoints/epoch-120",
+  "weights_sha256": "8f465c3b8ef6ac64ff41b47ec1f391cf79a6c0e0b5ef425a10774b51d0dd6829",
+  "warnings": [],
+  "training_checkpoint": "/home/sirlab2/minseo/capstone_act/tmp/act/runs/il-150datasets-v4-d8972519492c-9foefpg4/checkpoints/epoch-120",
+  "loss": 0.0043204473331570625,
+  "continuation_epoch": 120,
+  "continuation_step": 194760,
+  "dataset_id": "d8972519492c",
+  "dataset_name": "IL-version1",
+  "episodes": 135,
+  "frames": 207784,
+  "manifest_sha256": "e9edde908028e1b1550e03e01b189e262ada035811a5b6723477c05273daa23e",
+  "training_type": "scratch",
+  "parent_checkpoint": null,
+  "resumed_from": null,
+  "source_run": "/home/sirlab2/minseo/capstone_act/tmp/act/runs/il-150datasets-d8972519492c-ITTZrV34",
+  "parent_run": null,
+  "parent_weights_sha256": null,
+  "architecture": {
+    "policy_class": "act",
+    "vision_backbone": "resnet18",
+    "dim_model": 512,
+    "chunk_size": 20,
+    "robot_mode": "single_robot_gripper",
+    "control_mode": "task_space",
+    "output_shapes": {
+      "action.end_pos": [
+        3
+      ],
+      "action.end_ori": [
+        6
+      ],
+      "action.gripper_command": [
+        1
+      ]
+    },
+    "n_heads": 8,
+    "n_encoder_layers": 4,
+    "n_decoder_layers": 1,
+    "use_vae": true,
+    "latent_dim": 32,
+    "dropout": 0.1,
+    "kl_weight": 10.0
+  },
+  "training": {
+    "seed": 0,
+    "batch_size": 128,
+    "optimizer": "AdamW",
+    "lr": 1e-05,
+    "lr_backbone": 1e-05,
+    "weight_decay": 0.0001,
+    "steps_per_epoch": 1623,
+    "sampling": "global shuffle, drop_last",
+    "labels_sha256": "b25fe4cadff2eab059f74ff4508518ce56a76136a49a7e7170b6880de14d9bf9",
+    "handle_weight": 0.002,
+    "relative_weight": 0.002
+  },
+  "training_mode": "optimized",
+  "git": {
+    "repo_commit": null,
+    "official_commit": "6d3e1bb9bfe7e4886f83141c443df39f7078fad0",
+    "dirty": null,
+    "official_train_sha256": "c9cd8104dedc00b7db08ba39ad56a5ba385f6b7509fd49cc83cb2654bd4cd4ba"
+  }
+}

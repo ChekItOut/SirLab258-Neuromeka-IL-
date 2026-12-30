@@ -1,0 +1,133 @@
+{
+  "protocol": "field-v1",
+  "mode": "temporal",
+  "coeff": 0.01,
+  "duration_s": 70.0,
+  "control": "task_abs",
+  "device": "cuda",
+  "code": {
+    "local": {
+      "scripts/act/infer.py": "3ca64171d4028ef418a075f9a107d4a856400cae032fa8c13118f39c6b5cd2fe",
+      "scripts/act/infer_temporal.py": "9a197342dfb91e54fb0617284990157b5a1bf99db353f6d8fa81477b78ffb647",
+      "scripts/act/integration.py": "69a882c5887751eaea501e7935fe9938124776d9e563ad047be27aa0e724a6ad",
+      "scripts/act/recording_timing.py": "4362a6a6c4dde69cf1b566075a1cfb7313325a2b8fb462f0c9ba1e219ef6969b",
+      "scripts/act/task_absolute.py": "22b35f11c5525b13f5b8ea5fb54b91346adcd747de3f413a5cef500986e3ef38",
+      "scripts/act/mark7.py": "7374ebcc6ab3b2c6c0f1598d09ee754cd4919c2eb6b56ef21a2785b7e0965ba5",
+      "scripts/act/dataset.py": "5204f8ba8447397873e813d48e454a1ec5b51ce5e2caca2b5d16220ac30eb278",
+      "scripts/act/experiment_record.py": "203f22ac433b90c9a159cf7fc33a6c699757de715c72fcab9aa54e1a6f73fe96",
+      "scripts/act/experiment_context.py": "adb2026ee18b90e3653cbb47ba9148657d0a327d487ff1edec3725ec1935c77c",
+      "scripts/act/experiment_trace.py": "955bbbc8b5454ddfac9ab7539fbc38a8fd3ddc9d32b68e49b24b3de527b138c6",
+      "scripts/act/experiment_metrics.py": "f234aad2e99e702848960ab6a74d9922baa39f527ff9c3dff556e15a57f9ad55",
+      "tools/diagnostics/task_absolute_check.py": "3f9ed905eccc912912c7ce98b006092546bd3a9ab2b159077f1983df92fc69b9",
+      "scripts/act/infer_guided.py": "a800048a513a8e6b2e6c8427c40879cf26c5609c3b70a9564c84b31da6e68e0e",
+      "scripts/act/guided_action.py": "4ee4e64b104cf59a4df97fa6d0bb26f711dcba5b829e36405ea2dcd4c46b9aa6",
+      "scripts/act/task_context.py": "e639c4e8cedae676cd5fbf5377fc760810df21d5f820c425849c5959d7e15068",
+      "scripts/act/task_history.py": "46aa1aaaba8b97d1c62e4e5a0e1921fe6a39a8611fdef2edd5b9de126b3a123d",
+      "scripts/act/task_labels.py": "ab1ff5d1d55a5a9a03efc1be20d6827a2b2109dc62e67bfbe3015356a19ce779"
+    },
+    "il": {
+      "deploy/middle_level_controller/act_il/controller.py": "08cb0e8a4be45c11459e842a8177f272f394fd7a5edea78978e959a8d20255f7",
+      "deploy/middle_level_controller/act_il/model.py": "630c39a8ed5f7b9ff8b1515f415153b1c780a153c9597ee400c436c0a6cef02d",
+      "deploy/communication/robot.py": "a8f3c4625ad6a86071a92be387f198b95bc58f06631deba4afaadbfb7dcd88ba",
+      "deploy/helper/controller_utils.py": "46f7df5c4fd012d7434c81e3bcf26211cc60f35738def67d956309981b44d6f3",
+      "deploy/helper/math_utils.py": "fa147cafbfbe137a5cff00d4a447b69c9faedcd4f070fcee920c37767fc8249e",
+      "deploy/helper/config_utils.py": "7833412992cc9141172fabe924c8927e904ea24b8d84a219c680056bd39c1e1b",
+      "deploy/helper/extra_utils.py": "996a29e521094b083ab17af4700f05ae2d462d880ca889b263da668f492e496e",
+      "train/nrmk_il/src/nrmk_il/policies/normalize.py": "05b6bc1e4afe4d331d9ab09636e748b4eb5cea88c59959eddb50d0613f07b4d2",
+      "train/nrmk_il/src/nrmk_il/policies/selection.py": "3e72ac505b653861d1ded50f03b8a8e1ece1727700c0b1257af76e0836908f2b",
+      "train/nrmk_il/src/nrmk_il/policies/ACT/modeling_act.py": "1d9e1819dbcc688ac38ee12cab0fd652fc0472f98395aeca30405ace23a2d539",
+      "train/nrmk_il/src/nrmk_il/policies/ACT/configuration_act.py": "d01e007cb2acafef542ad5f0cc1ad7add2e174baa2a3c67df0f637143d01b3bb",
+      "train/nrmk_il/src/nrmk_il/helper/utils.py": "c923958b2dd04803559cafc8f634fd029f1293334b0d82a7e07630f29703f14f"
+    }
+  },
+  "versions": {
+    "python": "3.10.18",
+    "torch": "2.7.1+cu128",
+    "torchvision": "0.22.1+cu128",
+    "numpy": "1.26.4",
+    "opencv-python": "4.11.0.86",
+    "pyrealsense2": "2.56.5.9235",
+    "neuromeka": "3.4.2.2"
+  },
+  "input_files": {
+    "config.yaml": "147c38dc951ec469236d68d5b9905642757fb5cff16e19cc198657ada6297120",
+    "dataset_stats.pkl": "a69ff644dc98bf2d6072ee243e7e0915c1932cbdef583e22e7e88c94980f1d50"
+  },
+  "preprocessing": {
+    "pipeline": "RGB8 / crop / cv2.resize linear / CHW float32 / 255 / ACT normalization",
+    "crop": null,
+    "input_shapes": {
+      "observation.images.rgb.cam1": [
+        3,
+        224,
+        224
+      ],
+      "observation.images.rgb.cam2": [
+        3,
+        224,
+        224
+      ],
+      "observation.qpos": [
+        6
+      ],
+      "observation.qvel": [
+        6
+      ],
+      "observation.prev_gripper_command": [
+        1
+      ]
+    },
+    "output_shapes": {
+      "action.end_pos": [
+        3
+      ],
+      "action.end_ori": [
+        6
+      ],
+      "action.gripper_command": [
+        1
+      ]
+    },
+    "input_normalization_modes": {
+      "observation.images.rgb.cam1": "mean_std",
+      "observation.images.rgb.cam2": "mean_std",
+      "observation.qpos": "mean_std",
+      "observation.qvel": "mean_std"
+    },
+    "output_normalization_modes": {
+      "action.end_pos": "mean_std"
+    },
+    "use_success_detector": null
+  },
+  "mark7_sha256": "17f8eb1dd75e0ebb1c18fe79afc8055dbb70d7ccaf586b7d3fdeb97235c71e6f",
+  "guard": {
+    "enforce_tcp_bounds": false,
+    "tcp_min_mm": null,
+    "tcp_max_mm": null,
+    "rpc_s": 0.5,
+    "settle_s": 2.0,
+    "home_deg": [
+      0.005221,
+      40.003174,
+      -129.99664,
+      90.00087,
+      0.000435,
+      90.507
+    ],
+    "home_joint_norm_tolerance_deg": 0.5,
+    "approved": true,
+    "teleop": "TELE_RAW / TELE_TASK_ABSOLUTE",
+    "stop_fallback": "CAT2",
+    "collector_stall_detector": false,
+    "collector_tracking_limit": false
+  },
+  "control_dt_s": 0.03333333333333333,
+  "vel_ratio": 0.1,
+  "acc_ratio": 0.5,
+  "chunk_size": 20,
+  "n_action_steps": 1,
+  "checkpoint_n_action_steps": 10,
+  "temporal_ensemble_momentum": null,
+  "handle_guidance": true,
+  "task_context": "act-task-context-v7-1"
+}

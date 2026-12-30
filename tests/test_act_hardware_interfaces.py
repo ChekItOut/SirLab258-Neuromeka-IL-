@@ -447,22 +447,31 @@ class XboxTests(unittest.TestCase):
         self.assertAlmostEqual(last[0] - first[0], 10.0)
         self.assertAlmostEqual(last[5] - first[5], np.rad2deg(0.025), places=5)
 
-    def test_operational_team_speed_and_retired_view_chords(self):
+    def test_operational_team_speed_display_and_steps(self):
+        from scripts.act.recorder_gui import _speed_text
+        from scripts.act.team_joint import TeamJointTeleop
+
+        team = TeamJointTeleop()
+        self.xbox.use_team_input(team, operational=True)
+        self.poll()
+        self.assertEqual(_speed_text(self.xbox), "입력 속도 · 1.00 mm/tick · 30 mm/s · 0.06 rad/s")
+        self.poll(view=True, rb=True)
+        self.poll(view=True, rb=True)
+        self.assertEqual(_speed_text(self.xbox), "입력 속도 · 1.25 mm/tick · 37.5 mm/s · 0.075 rad/s")
+        for button, levels in (("lb", (4, 3, 2, 1, 1)), ("rb", (*range(2, 21), 20))):
+            for level in levels:
+                self.poll(view=True)
+                self.poll(view=True, **{button: True})
+                self.assertEqual(self.xbox.team_step_mm, level * 0.25)
+                self.assertAlmostEqual(self.xbox.translation_speed * 1000, level * 7.5)
+        self.assertEqual(_speed_text(self.xbox), "입력 속도 · 5.00 mm/tick · 150 mm/s · 0.3 rad/s")
+
+    def test_operational_team_retired_view_chords(self):
         from scripts.act.team_joint import TeamJointTeleop
 
         team = TeamJointTeleop()
         self.xbox.use_team_input(team, operational=True)
         team.reset(team.parameters["capstone_home_joint_deg"])
-        hz = team.parameters["control_hz"]
-        self.poll()
-        self.assertEqual(self.xbox.team_step_mm * hz, 100.)
-        self.assertEqual(self.xbox.translation_speed * 1000, 100.)
-        self.poll(view=True, rb=True)
-        self.poll(view=True, rb=True)
-        self.assertEqual(self.xbox.team_step_mm * hz, 107.5)
-        self.poll(view=True, lb=True)
-        self.assertEqual(self.xbox.team_step_mm * hz, 100.)
-
         for button in ("x", "grasp"):
             with self.subTest(button=button):
                 self.poll()

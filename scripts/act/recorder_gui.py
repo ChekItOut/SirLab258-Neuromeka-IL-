@@ -17,6 +17,14 @@ _PREVIEW_PERIOD = 1 / 30
 _STATUS_INTERVAL_MS = 125
 
 
+def _speed_text(xbox):
+    if xbox.operational_team:
+        title = f"입력 속도 · {xbox.team_step_mm:.2f} mm/tick"
+    else:
+        title = f"속도 {xbox.speed_level}/{xbox.SPEED_LEVELS}"
+    return f"{title} · {xbox.translation_speed * 1000:g} mm/s · {xbox.rotation_speed:g} rad/s"
+
+
 def _load_desktop_tk():
     # The standalone Tk omits Xft/fontconfig. Load Ubuntu's matching Tcl/Tk
     # before _tkinter so this process can see the installed desktop fonts.
@@ -571,10 +579,7 @@ class RecorderWindow:
                 episode_id = (session.data_collector.traj_num if session.operational_team and (pending or saving)
                               else active.next_episode)
                 update_label(metrics, text=f"Episode {episode_id + 1}  ·  {frame_count:,} 프레임  ·  기록 {fps:.1f} FPS")
-                xbox = session.xbox
-                speed_title = "입력 속도" if xbox.operational_team else f"속도 {xbox.speed_level}/{xbox.SPEED_LEVELS}"
-                update_label(speed, text=f"{speed_title} · "
-                                         f"{xbox.translation_speed * 1000:g} mm/s · {xbox.rotation_speed:g} rad/s")
+                update_label(speed, text=_speed_text(session.xbox))
                 observation = session.latest_robot_state
                 if observation is not None:
                     q = "  ".join(f"{value:.2f}" for value in observation["q"])

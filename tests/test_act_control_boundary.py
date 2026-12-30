@@ -1407,7 +1407,7 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.assertEqual(self.rpc.sent.count("StartTeleOp"), 2)
             self.assertNotIn("MoveTeleJ", self.rpc.sent)
             self.transport.write.assert_not_called()
-            self.assertAlmostEqual(self.xbox.translation_speed * 1000, 100.)
+            self.assertAlmostEqual(self.xbox.translation_speed * 1000, 30.)
             self.assertFalse(self.xbox.recording_active)
             self.expect_unsaved(session)
 
@@ -2103,7 +2103,7 @@ class TaskAbsoluteTests(unittest.TestCase):
         uninterrupted.reset(origin)
         expected_moves = []
         for axes in (lateral, lateral, NEUTRAL, NEUTRAL, lateral):
-            candidate = uninterrupted.prepare(XboxSample(1., axes), 100/30)
+            candidate = uninterrupted.prepare(XboxSample(1., axes), 1.0)
             if candidate is not None:
                 expected_moves.append(candidate.astype(np.float32))
                 uninterrupted.accept(candidate)
@@ -2341,6 +2341,88 @@ class TaskAbsoluteTests(unittest.TestCase):
             self.assertFalse(session._auto_arm_pending)
             self.assertEqual(session.phase, "disarmed")
             self.assertEqual(self.rpc.sent.count("StartTeleOp"), 2)
+
+    def test_homepos_single_move_and_digit_stop_without_recorder(self):
+        import fcntl
+        import pty
+        from time import monotonic
+        import tty
+        from evdev import ecodes
+        from scripts.act import collect, homepos
+
+        master, terminal = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, terminal)
+        tty.setcbreak(terminal)
+        (self.tmp / ".act_deploy").mkdir()
+        self.source.device.info.bustype = ecodes.BUS_USB
+        self.source.read.side_effect = lambda: replace(self.sample, timestamp=monotonic())
+        with (patch.object(collect, "ROOT", self.tmp),
+              patch.object(os, "tcgetpgrp", return_value=os.getpgrp()),
+              patch.object(EvdevXbox, "connect", return_value=self.source),
+              patch.object(Mark7Client, "connect") as connect,
+              patch.object(self.robot_module, "RobotClient", side_effect=lambda **kw: copy.copy(self.rpc.sdk))):
+            with (self.tmp / ".act_deploy/task_absolute.lock").open("a") as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    homepos.run(terminal)
+            self.sample = replace(self.sample, axes=(1., 0., 0., 0., 0., 0., 0.))
+            self.assertNotEqual(homepos.run(terminal), 0)
+            self.assertEqual(self.rpc.sent, [])
+            self.sample = replace(self.sample, axes=NEUTRAL)
+            self.assertEqual(homepos.run(terminal), 0)
+            self.assertEqual(self.rpc.sent, ["MoveJ"])
+            np.testing.assert_allclose(self.rpc.joints, collect._REVIEWED_HOME, atol=1e-4)
+            self.rpc.calls.clear()
+            self.rpc.joints = list(collect._REVIEWED_WORK_START)
+            self.assertNotEqual(homepos.run(terminal), 0)
+            self.assertEqual(self.rpc.sent, [])
+            self.rpc.joints = [0.] * 6
+            os.write(master, b"9")
+            self.assertNotEqual(homepos.run(terminal), 0)
+            self.assertEqual(self.rpc.sent, [])
+            for digit in "0123456789":
+                def after_send():
+                    os.write(master, digit.encode())
+                    return common_msgs.Response(code=0)
+
+                self.rpc.calls.clear()
+                self.rpc.fail["MoveJ"] = after_send
+                self.assertNotEqual(homepos.run(terminal), 0)
+                self.assertEqual(self.rpc.sent, ["MoveJ", "StopMotion"])
+                stop = next(req for name, req, _ in self.rpc.calls if name == "StopMotion")
+                self.assertEqual(stop.category, StopCategory.CAT2)
+            connect.assert_not_called()
+
+    def test_gripopen_only_opens_mark7_under_control_lock(self):
+        import fcntl
+        from scripts.act import collect, gripopen
+
+        (self.tmp / ".act_deploy").mkdir()
+        with (patch.object(gripopen, "ROOT", self.tmp),
+              patch.object(Mark7Client, "connect", return_value=self.gripper) as connect,
+              patch.object(self.gripper, "MoveGripper", wraps=self.gripper.MoveGripper) as move):
+            with (self.tmp / ".act_deploy/task_absolute.lock").open("a") as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    gripopen.run()
+                connect.assert_not_called()
+            gripopen.run()
+            connect.assert_called_once_with(json.loads(collect.OPERATION_PROFILE.read_text())["devices"]["mark7_port"])
+            move.assert_called_once_with(1)
+            self.assertEqual(self.gripper.last_written_command, 1)
+            self.transport.close.assert_called_once()
+
+    def test_gripopen_closes_on_write_error(self):
+        from scripts.act import gripopen
+
+        (self.tmp / ".act_deploy").mkdir()
+        self.transport.write.side_effect = OSError("serial write failed")
+        with (patch.object(gripopen, "ROOT", self.tmp),
+              patch.object(Mark7Client, "connect", return_value=self.gripper),
+              self.assertRaisesRegex(OSError, "serial write failed")):
+            gripopen.run()
+        self.transport.close.assert_called_once()
 
     def test_share_stops_pending_home_and_discard_does_not_rearm(self):
         origin = (-10.71, -20.91, -120.74, 120., -52.4, 9.43)

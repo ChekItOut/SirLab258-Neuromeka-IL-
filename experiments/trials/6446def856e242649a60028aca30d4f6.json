@@ -1,0 +1,14 @@
+{
+  "id": "6446def856e242649a60028aca30d4f6",
+  "schema": 1,
+  "started_at": "2026-12-30T16:57:30.947+09:00",
+  "ended_at": "2026-12-30T16:58:30.891+09:00",
+  "model_id": "f897f7863a1841c9911ec39e8a014a24cd68b29868b30981fea21a5e418ef43f",
+  "termination": "operator_disarm",
+  "controller_error": null,
+  "stop_confirmed": true,
+  "command_error": false,
+  "safety_stop": false,
+  "status": "excluded",
+  "result": "N"
+}

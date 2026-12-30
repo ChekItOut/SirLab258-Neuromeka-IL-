@@ -71,7 +71,7 @@ def bind_local_mark7_policy(controller, mark7):
     bind_mark7(robot, mark7)
 
 
-def bind_training_rgb_resize(local_policy):
+def bind_training_rgb_resize(local_policy, *, capture_rgb=None):
     """Use the training loader's resize in the official RGB policy wrapper."""
     import cv2
     import numpy as np
@@ -83,6 +83,9 @@ def bind_training_rgb_resize(local_policy):
 
     def resize(chw):
         rgb = chw.permute(1, 2, 0).numpy().astype(np.uint8)
-        return torch.from_numpy(cv2.resize(rgb, (width, height))).permute(2, 0, 1).float()
+        resized = cv2.resize(rgb, (width, height))
+        if capture_rgb is not None:
+            capture_rgb(resized)
+        return torch.from_numpy(resized).permute(2, 0, 1).float()
 
     local_policy.image_resize = resize

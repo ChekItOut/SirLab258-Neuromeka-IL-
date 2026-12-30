@@ -5,12 +5,58 @@ from threading import Event, Thread
 from time import monotonic
 
 import grpc
+import numpy as np
 
 from scripts.act.task_absolute import _DeadlineStub, _ack
 
 
 _SAMPLE_PERIOD_S = 0.2
 _SAFETY_SAMPLE_EVERY = 5
+
+
+class PolicyInputCapture:
+    """Hold the exact resized RGB inputs in memory and write them after DISARM."""
+
+    def __init__(self, directory, field):
+        self.directory = directory
+        self.field = field
+        self.cameras = {}
+        self.rows = []
+        self.images = []
+        self.row = None
+
+    def begin(self, row, prev_gripper):
+        self.row = row
+        self.images = []
+        row["policy_prev_gripper_command"] = prev_gripper
+        row["camera"] = {name: camera.last_read for name, camera in self.cameras.items()}
+
+    def image(self, rgb):
+        self.images.append(rgb)
+        if len(self.images) == len(self.cameras):
+            self.row["policy_rgb_index"] = len(self.rows)
+            self.rows.append(tuple(self.images))
+
+    def save(self):
+        info = {
+            "directory": self.directory.name,
+            "frames": len(self.rows),
+            "pixel_format": "RGB uint8, resized to policy input before division by 255",
+            "cameras": {name: {"serial": str(camera.serial), "file": f"{name}.npy"}
+                        for name, camera in self.cameras.items()},
+        }
+        self.field["policy_rgb"] = info
+        if not self.rows:
+            return
+        for index, camera in enumerate(info["cameras"].values()):
+            path = self.directory / camera["file"]
+            images = np.lib.format.open_memmap(path, mode="w+", dtype=np.uint8,
+                                              shape=(len(self.rows), *self.rows[0][index].shape))
+            for tick, row in enumerate(self.rows):
+                images[tick] = row[index]
+            images.flush()
+            del images
+        self.rows.clear()
 
 
 def _read(sdk, method, fields):

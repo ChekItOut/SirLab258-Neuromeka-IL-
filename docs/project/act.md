@@ -2,19 +2,35 @@
 
 현재 운용 조합과 채택·보류·실패 이력은 [ACT 기능 및 실험 레지스트리](../act/experiment_registry.md)에서 관리한다.
 
+실물 추론은 [기본 실물 추론 명령어](../act/experiment-record.md#기본-실물-추론-명령어)를 사용한다. Temporal Ensembling과 정량 기록을 함께 켜고 속도 비율 0.10으로 최대 70초간 실행한다. [전체 실험 결과](../../EXPERIMENT_RECORD.md)에서 모델별 기록을 확인할 수 있다.
+
+## 데이터셋 선택 없이 Home으로 이동
+
+**`homepos`를 입력하면 추가 확인 없이 로봇이 움직일 수 있다.** Conty에서 대상 Indy7의 주소가 USB LAN `10.42.0.52`인지 확인한다. 다른 제어 프로그램을 종료하고 유선 Xbox를 중립으로 둔다. 빈 그리퍼와 배선, 팔 전체가 작업대나 사람과 간섭하지 않는 검증된 복귀 경로에서만 사용한다. 물리 비상정지 버튼을 즉시 사용할 수 있어야 한다.
+
+활성 터미널에서 `homepos`를 한 번 실행한다. Recorder의 Home으로 MoveJ 한 번을 요청하고 도착과 정지를 확인하면 종료한다. 카메라·데이터셋·그리퍼 제어·자동 ARM은 사용하지 않는다. 기존 녹화 설정의 기본 IP는 그대로 유지한다.
+
+이동 중 해당 터미널에서 **숫자 0~9 중 하나**를 누르면 Enter 없이 정지를 요청한다. Xbox Share와 Ctrl+C도 사용할 수 있다. 통신 응답 대기 중에는 입력 처리가 늦어질 수 있다. 화면의 정지 확인과 실제 정지 상태를 모두 확인한다. 통신 단절, 이상 동작 또는 정지 미확인 시 현장 [물리 비상정지](https://www.neuromeka.com/controlbox) 절차를 따른다. 이 명령의 실물 정지 시간과 제동거리는 미검증이다.
+
+## 그리퍼만 열기
+
+**`gripopen`을 실행하면 즉시 Mark7 개방 명령을 한 번 보낸다.** 팔의 위치나 정지 상태를 조회하지 않으므로 실행 전에 팔이 멈췄는지, 손가락이 펴질 공간이 있는지, 떨어질 물체가 없는지 확인한다. Home 복귀와 독립적으로 사용할 수 있으며 Xbox와 카메라는 필요 없다.
+
+[운영 설정](../../scripts/act/team-operation.json)의 `devices.mark7_port`를 사용한다. `homepos`나 Recorder, 추론 프로그램이 같은 제어 잠금을 보유하면 전송하지 않는다. 전송 완료 메시지는 시리얼 쓰기 성공을 뜻한다. 실제로 그리퍼가 펴졌는지는 현장에서 확인한다.
+
 ## 기본 Recorder · 팀 QP native
 
 ```bash
 ./scripts/bin/act record --gui
 ```
 
-두 RGB 카메라와 Xbox·Mark7 초기화가 끝나고 30 Hz용 Dataset을 선택하면 입력 중립, 로봇 Idle·정지, TeleOp 모드 확인을 거쳐 자동 ARM한다. ARM 상태에서는 녹화 전에도 팔과 그리퍼를 조작할 수 있다. 초기 병진 입력은 **100 mm/s**다. 30 Hz에서 스틱을 끝까지 밀었을 때 목표 증가량은 평활 가속을 거쳐 프레임당 100/30 mm에 도달한다. 실측 TCP 속도는 경로와 제어기 추종에 따라 달라진다. SDK는 Joint Relative, 속도·가속 비율은 **0.8/1.0**이다. 팀 원본의 속도 연동식에 따라 초기 최대 회전 입력은 0.2 rad/s다. [Xbox 입력](../../scripts/act/xbox.py) · [운영 설정](../../scripts/act/team-operation.json)
+두 RGB 카메라와 Xbox·Mark7 초기화가 끝나고 30 Hz용 Dataset을 선택하면 입력 중립, 로봇 Idle·정지, TeleOp 모드 확인을 거쳐 자동 ARM한다. ARM 상태에서는 녹화 전에도 팔과 그리퍼를 조작할 수 있다. Recorder를 새로 실행하면 병진 입력은 **1.00 mm/tick (30 mm/s)**으로 시작한다. GUI에는 한 제어 주기의 병진 입력과 초당 병진·회전 입력이 함께 표시된다. 스틱을 끝까지 밀었을 때 평활 가속을 거쳐 설정한 입력에 도달한다. 실측 TCP 속도는 경로와 제어기 추종에 따라 달라진다. SDK는 Joint Relative, 속도·가속 비율은 **0.8/1.0**이다. 팀 원본의 속도 연동식에 따라 초기 최대 회전 입력은 0.06 rad/s다. [Xbox 입력](../../scripts/act/xbox.py) · [운영 설정](../../scripts/act/team-operation.json)
 
 | Xbox | 기본 동작 |
 |---|---|
 | 왼쪽 스틱 / 트리거 | XY / Z 병진 |
 | 오른쪽 스틱 좌우 / D-pad / 일반 X·Y | yaw / roll·pitch / J6 조그 |
-| View+LB / View+RB | 입력 속도 7.5 mm/s씩 감소 / 증가. 범위 7.5–150 mm/s |
+| View+LB / View+RB | 누를 때마다 0.25 mm/tick (7.5 mm/s)씩 감소 / 증가. 범위 0.25–5.00 mm/tick (7.5–150 mm/s) |
 | A / B | Mark7 파지 / 개방 |
 | View+Y | 녹화 전이나 녹화 종료 후 기존 Home으로 MoveJ. 저장 대기와 파일 저장 중에도 사용 가능 |
 | View+X / View+A | 할당 없음 |
@@ -43,7 +59,7 @@
 | `config/indy7.yaml` | `cf5fd1ee2879dfdcded75fa46d008d817bd7e73c1a16941ad329ca681ab64d38` | 제어·SDK 설정 원본. 운영 Home MoveJ 비율은 ACT 프로필에서 지정 |
 | `capstone_teleop/qp_teleop.py` | `ee588f87178b3c191b8eaaf290328943820fa871c8a4f1dc20cf894c9945312e` | `joy_callback`, `joint_callback`, `control_loop`의 J6 버튼, ARM 원점, 누적 송신 처리 |
 
-팀 원본의 초기 병진은 1 mm/tick이며, 이식 후 운영 초깃값은 100/30 mm/tick이다. 왼쪽 스틱은 XY, 트리거는 Z, 오른쪽 스틱 좌우는 yaw, D-pad는 roll/pitch, 일반 X/Y는 J6 조그다. 관절 속도는 45°/s, 소프트 마진은 15°, 회전·중앙·감쇠 가중치는 25/0.08/0.04다. SDK 평활 계수·차단주파수·오차 이득은 0.5/8/10이다. 새 호스트는 기록에 쓰는 evdev 표본을 팀의 SDL2·ROS joy 3.3.0 축 표현으로 변환한다. 운영체제의 입력 이벤트 시각과 실물 응답은 현장 확인 대상이다. [팀 설정](../../scripts/act/team_qp/indy7.yaml) · [관절 송신 연결](../../scripts/act/team_joint.py)
+일반 수집의 초깃값과 증감 폭은 팀 설정의 `linear_step_mm`, `linear_step_delta_mm`를 따른다. 2026년 12월 30일 변경 전에는 운영 초깃값이 100/30 mm/tick이었다. 현재 0.25 mm/tick 간격에서 여기에 가장 가까운 값은 3.25 mm/tick (97.5 mm/s)이다. 왼쪽 스틱은 XY, 트리거는 Z, 오른쪽 스틱 좌우는 yaw, D-pad는 roll/pitch, 일반 X/Y는 J6 조그다. 관절 속도는 45°/s, 소프트 마진은 15°, 회전·중앙·감쇠 가중치는 25/0.08/0.04다. SDK 평활 계수·차단주파수·오차 이득은 0.5/8/10이다. 새 호스트는 기록에 쓰는 evdev 표본을 팀의 SDL2·ROS joy 3.3.0 축 표현으로 변환한다. 운영체제의 입력 이벤트 시각과 실물 응답은 현장 확인 대상이다. [팀 설정](../../scripts/act/team_qp/indy7.yaml) · [관절 송신 연결](../../scripts/act/team_joint.py)
 
 팀 모션에서는 확인된 ARM 직후의 실측 관절을 원점으로 잡고, 활성 프레임마다 원점 기준 누적 상대 목표를 보낸다. ACK 뒤에만 다음 계산의 누적값을 갱신한다. HDF5의 `tele_abs_control_0`는 **원점 + SDK 송신 정밀도(float32)의 ACK된 상대 목표**에서 계산한 GA12 플랜지 FK다. `p_0`는 같은 수집 주기의 실측 TCP다. 첫 ACK 전에는 학습 행을 만들지 않는다. 이후 중립 행은 직전 Action과 ACK 시각을 참조하며 그 행의 송신·ACK 시각은 비워 둔다. RGB 두 대, HDF5 키와 공식 전처리는 기존 구현을 쓴다. 30 Hz 전용 Dataset을 사용한다. 기존 프리셋의 10/20프레임은 각각 약 0.33/0.67초이므로 이 시연으로 학습한 정책의 실행 주기도 30 Hz를 기준으로 한다.
 
@@ -552,12 +568,7 @@ bash scripts/act/prepare_training.sh "$TRAIN_RUN" "$VALIDATION_RUN" "$TEST_RUN"
 `WORK`에는 위 명령이 출력한 절대 `.../step12-*/train` 경로를 지정합니다. 학습은 운영자가 실제 train 데이터와 GPU를 확인한 뒤 별도로 실행합니다. 공식 로더는 미완성 배치를 버리므로 `ACT_BATCH_SIZE`는 train 프레임 수 이하로 선택합니다.
 
 ```bash
-(
-  cd "$WORK"
-  export PYTHONPATH="$WORK/nrmk_il/src"
-  "$ACT_VENV/bin/python" -B imitate.py --config-path "$WORK/config" --config-name capstone_act_rgb \
-    train.num_epochs="$ACT_EPOCHS" train.batch_size="$ACT_BATCH_SIZE"
-)
+./scripts/bin/act train "$WORK" train.num_epochs="$ACT_EPOCHS" train.batch_size="$ACT_BATCH_SIZE"
 ```
 
 공식 출력은 `$WORK/weights/capstone_act_rgb/<모델 ID>/`의 `policy_last.ckpt`, `dataset_stats.pkl`, `config.yaml`입니다. 세 파일을 함께 보관합니다. `CHECKPOINT`에는 자신이 생성한 신뢰할 수 있는 이 디렉터리를 지정합니다. 오프라인 명령은 보류한 테스트 Episode로 Action chunk, TCP 단위·회전, 이진 그리퍼와 reset을 확인합니다.
@@ -818,7 +829,7 @@ split을 지정합니다. 수집이 끝난 후 실행합니다.
 ./scripts/bin/act eval "$CHECKPOINT" "$WORK/processed_data/capstone_act_rgb_test/0.h5" "$WORK/offline-actions.npz"
 ```
 
-`WORK`는 전처리가 출력한 공식 학습 워크스페이스입니다. 오프라인 평가는 학습과 동일한 RGB resize 경로를 사용합니다. 실물 추론에는 [별도 실행 절차](#v1-실물-추론)를 사용합니다.
+`WORK`는 전처리가 출력한 공식 학습 워크스페이스입니다. 오프라인 평가는 학습과 동일한 RGB resize 경로를 사용합니다. 실물 추론에는 [기본 실물 추론 명령어](../act/experiment-record.md#기본-실물-추론-명령어)를 사용합니다.
 
 현장 승인 후 한 세션에서 DISARM으로 기존 Home과 P1의 승인 경로를 각각 확인합니다.
 승인된 작업 자세에서 첫 속도 단계로 바구니 접근·파지·이동·퇴피를 확인합니다.
@@ -832,6 +843,34 @@ split을 지정합니다. 수집이 끝난 후 실행합니다.
 레이아웃 변경 후 로컬 Tk 창에서 데이터셋 목록, 선택 후 Recorder 진입, 창 크기에 따른 두 가짜 RGB 영상의
 가로·세로 재배치와 종횡비 유지를 확인했습니다. 실카메라 프리뷰와 GUI 사용 중 기록 주기,
 정상 작업 범위·속도 및 Home/P1 실물 경로는 현장 검증 대기입니다.
+
+## ACT 학습 실행 방식
+
+2026-12-23부터 프로젝트의 표준 IL ACT 학습은 `optimized`가 기본입니다. 신규 학습, 가중치로 시작하는 파인튜닝, `--resume`과 `scripts.act.startup_training`에서 공통으로 사용합니다. 작업 디렉터리의 `imitate.py`를 단독 실행하면 프로젝트의 최적화·재개·기록 기능을 거치지 않습니다.
+
+아래는 서로 다른 실행 예시입니다. 원래 사용하던 학습률, 배치 크기, 에폭 및 저장 주기 인자는 그대로 전달합니다. `WORK`는 전처리 워크스페이스입니다. `PARENT`는 가중치가 있는 디렉터리, `BUNDLE`은 학습 상태까지 저장한 epoch 디렉터리입니다. 두 경로는 절대 경로를 권장합니다.
+
+```bash
+# 신규 학습
+./scripts/bin/act train "$WORK" train.num_epochs="$ACT_EPOCHS"
+
+# 가중치 기반 파인튜닝. AdamW는 새로 초기화
+./scripts/bin/act train "$WORK" "+base.pretrained_ckpt_dir=$PARENT" train.num_epochs="$ACT_EPOCHS"
+
+# 중단한 학습 재개. 저장한 AdamW와 난수 상태도 복원
+./scripts/bin/act train "$WORK" --resume "$BUNDLE" train.num_epochs="$ACT_EPOCHS"
+
+# 기존 학습 방식으로 한 번 실행
+./scripts/bin/act train "$WORK" --training-mode original train.num_epochs="$ACT_EPOCHS"
+```
+
+**기존 방식으로 복귀**하려면 같은 명령에 `--training-mode original`을 추가합니다. 파인튜닝과 재개에서도 같습니다. 현재 셸에서 계속 기존 방식을 쓰려면 `export ACT_TRAINING_MODE=original`을 실행합니다. `unset ACT_TRAINING_MODE`로 기본값을 복원하거나 개별 실행에 `--training-mode optimized`를 지정합니다. 명령행 옵션을 환경 변수보다 우선합니다. 이 선택은 다음 실행부터 적용됩니다.
+
+실행 로그의 `ACT training mode`와 `train-metrics.csv` 옆의 `training-runtime.json`에서 실행 방식, 초기 epoch·step, 컴파일·전송·매핑 설정과 기존 정밀도 설정을 확인할 수 있습니다. 실행 방식은 Hydra 설정과 재개 시 일치시켜야 할 학습 조건에서 분리했습니다. 추론 명령과 파일 형식은 같습니다.
+
+**적용 범위**는 고정 버전의 두 RGB 카메라, ResNet-18·VAE, 단일 그리퍼 절대 TCP 학습입니다. 원래 전처리한 연속·비압축 HDF5를 읽기 전용으로 매핑하므로 학습 중 전처리 파일을 변경하지 않습니다. 압축·청크 저장 데이터처럼 매핑 조건에 맞지 않는 입력은 안내에 따라 `original`로 실행합니다. DAGGER·별도 성공 판별기 학습은 기존 경로를 사용합니다. 처음 실행할 때는 백본 컴파일 준비 시간이 듭니다.
+
+ResNet-18에만 NCHW 배치를 유지하고 부동소수점 연산 융합을 제한한 컴파일을 적용합니다. 행렬곱 TF32는 꺼진 상태를 요구하며 기존 cuDNN 합성곱 설정은 그대로 둡니다. 전체 모델 컴파일, channels_last, AMP, CUDA Graph, fused AdamW는 사용하지 않습니다. [벤치마크와 적용 내역](../act/experiment_registry.md#2026-12-23--act-학습-속도-비교) · [공용 실행기](../../scripts/act/train.py) · [최적화 구현](../../scripts/act/train_optimized.py) · [메모리 매핑](../../scripts/act/train_mmap.py)
 
 ## ACT 학습 재개
 

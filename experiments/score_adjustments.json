@@ -1,0 +1,64 @@
+[
+  {
+    "edited_at": "2026-12-30T16:34:55+09:00",
+    "source": "사용자 지정 구역별 성공 집계, 개별 시도 판정과 Trace 보존",
+    "model_id": "1fa8d8f315b61948efb7d3915c30b3a10ee573a2a067b1914743ce9fb000eef2",
+    "config_id": "664481435897e4700b37fa77d33643b0ece9e9412eb86808d50b2c403a68df36",
+    "environment_id": "399bee173f228c2b5798fd43c06b71740351d3e3d65e90f69a5ac04b39526f8d",
+    "zone": "L4",
+    "trial_ids": [
+      "27460837a17549aa87ad030bda804cc3",
+      "2b2ed642d0944843b3b4b860e34483d9",
+      "972604c2ee5849d99231c2873c4da7e9",
+      "f3c706c3459f4b26a6790c0f4ff43573"
+    ],
+    "successes": 5
+  },
+  {
+    "edited_at": "2026-12-30T16:34:55+09:00",
+    "source": "사용자 지정 구역별 성공 집계, 개별 시도 판정과 Trace 보존",
+    "model_id": "1fa8d8f315b61948efb7d3915c30b3a10ee573a2a067b1914743ce9fb000eef2",
+    "config_id": "664481435897e4700b37fa77d33643b0ece9e9412eb86808d50b2c403a68df36",
+    "environment_id": "399bee173f228c2b5798fd43c06b71740351d3e3d65e90f69a5ac04b39526f8d",
+    "zone": "L5",
+    "trial_ids": [
+      "59aa96cc7d0f4e8ba78698fdeccd1a67",
+      "7bbfaa3b85c44aacba14af84f74b863b",
+      "a62a02396c524d31b2df143cecb25e88",
+      "550f70635b1b416d90aec1e01ae4bf96"
+    ],
+    "successes": 5
+  },
+  {
+    "edited_at": "2026-12-30T16:34:55+09:00",
+    "source": "사용자 지정 구역별 성공 집계, 개별 시도 판정과 Trace 보존",
+    "model_id": "1fa8d8f315b61948efb7d3915c30b3a10ee573a2a067b1914743ce9fb000eef2",
+    "config_id": "664481435897e4700b37fa77d33643b0ece9e9412eb86808d50b2c403a68df36",
+    "environment_id": "399bee173f228c2b5798fd43c06b71740351d3e3d65e90f69a5ac04b39526f8d",
+    "zone": "L6",
+    "trial_ids": [
+      "76eb958d9de741d782382cd427e76d21",
+      "4b560f02aac84d209f3bb902f8691172",
+      "0b4d4897813149f888e9c8baa6aa2929",
+      "4edbccbe7616474896a882f40ae1b205"
+    ],
+    "successes": 5
+  },
+  {
+    "edited_at": "2026-12-30T16:34:55+09:00",
+    "source": "사용자 지정 구역별 성공 집계, 개별 시도 판정과 Trace 보존",
+    "model_id": "1fa8d8f315b61948efb7d3915c30b3a10ee573a2a067b1914743ce9fb000eef2",
+    "config_id": "664481435897e4700b37fa77d33643b0ece9e9412eb86808d50b2c403a68df36",
+    "environment_id": "399bee173f228c2b5798fd43c06b71740351d3e3d65e90f69a5ac04b39526f8d",
+    "zone": "LC4",
+    "trial_ids": [
+      "a173445a040b4cc1b7c978c68bcdca56",
+      "0dce9305923448f6b281f6f28706f52f",
+      "ca22cb30209948468192d03d4bdce863",
+      "dd090f765e96409488adaa64560a413f",
+      "9a1559682c374764aa130f6b94ff7cf6",
+      "7b65828a6bf048788e91bc3028769327"
+    ],
+    "successes": 5
+  }
+]

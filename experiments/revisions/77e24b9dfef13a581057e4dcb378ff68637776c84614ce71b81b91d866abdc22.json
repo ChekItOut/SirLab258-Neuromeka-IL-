@@ -1,0 +1,23 @@
+{
+  "local": {
+    "commit": "5c893639078c25385465b87bb4e047a40cfe3213",
+    "dirty": true,
+    "changes": [
+      " M scripts/act/infer.py",
+      " M scripts/act/infer_temporal.py",
+      " M scripts/act/integration.py",
+      "?? scripts/act/experiment_context.py",
+      "?? scripts/act/experiment_metrics.py",
+      "?? scripts/act/experiment_record.py",
+      "?? scripts/act/experiment_trace.py",
+      "?? scripts/act/gripper_features.py",
+      "?? scripts/act/guided_action.py",
+      "?? scripts/act/infer_guided.py"
+    ]
+  },
+  "il": {
+    "commit": "6d3e1bb9bfe7e4886f83141c443df39f7078fad0",
+    "dirty": false,
+    "changes": []
+  }
+}

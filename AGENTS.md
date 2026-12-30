@@ -1,5 +1,6 @@
 # Capstone ACT 개발 지침
 
+- 사용자가 실물 추론 명령어를 요청하면 별도 조건이 없는 한 [기본 실물 추론 명령어](docs/act/experiment-record.md#기본-실물-추론-명령어)를 그대로 안내한다. 요청한 모델의 `CKPT`를 넣고 Temporal Ensembling(`scripts.act.infer_temporal`)과 `--vel-ratio 0.10 --duration 70 --experiment`를 사용한다. 구역은 실행 전에 입력받으며 사용자가 지정한 경우에만 `--zone`을 붙인다. 앙상블 미적용이나 상세 디버깅은 요청에 따라 별도로 안내한다.
 - ACT Baseline, 선택 기능, 운영에 채택한 조합, 미채택 실험 및 미구현·미검증 후보는 [ACT 기능 및 실험 레지스트리](docs/act/experiment_registry.md)에서 관리한다.
 - 기능을 추가하거나 실험을 수행하거나 채택 여부를 변경할 때 같은 작업에서 레지스트리를 갱신한다. 목적과 문제, Baseline과의 차이와 연결 방식, 구현 파일과 실행 방법, 비교 조건과 결과, 성공 여부와 부작용·한계, 상태와 결정 이유, 다른 기능과의 호환성을 기록한다.
 - 실패·미채택 실험도 유지한다. Trace·Dataset·Checkpoint·Git 및 분석 자료는 링크하고 상세 분석이나 운영 매뉴얼을 레지스트리에 복제하지 않는다. 결과가 없거나 실물 미검증인 항목은 그 상태를 명시한다.

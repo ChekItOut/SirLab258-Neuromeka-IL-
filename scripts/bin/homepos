@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../act/workspace.sh"
+cd "$ACT_ROOT"
+act_check_commit
+export PYTHONPATH="$ACT_ROOT:$ACT_IL_REPO/deploy:$ACT_IL_REPO/train/nrmk_il/src"
+export MPLBACKEND=Agg
+exec "$ACT_ROOT/.venv_deploy/bin/python" -B -m scripts.act.homepos "$@"
